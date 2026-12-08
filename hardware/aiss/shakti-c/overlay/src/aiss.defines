@@ -1,0 +1,4 @@
+`define AISSBase   'h0003_0000
+`define AISSEnd    'h0003_0FFF
+`define AISS_OPCODE 'b0001011
+`define AISS_FUNCT7 'b0001010

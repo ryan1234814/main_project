@@ -2,15 +2,15 @@
 """tests/asm-check.py — verify the generated .s files, not just their results.
 
 For every demo this checks the -O1 (hardware) assembly against the .aiir it was
-compiled from and against the AISS spec, using llvm-mc (built with the XAi
+compiled from and against the descriptor ABI, using llvm-mc (built with the XAi
 extension) as an independent encoding oracle:
 
-  1. op sequence   - the .word directives, in order, match the .aiir operations
-  2. encoding      - every custom word equals what llvm-mc produces for that op
-  3. bit fields    - opcode 0x0B, funct7 0x0A, funct3 per op, rd=t3/rs1=t1/rs2=t2
-  4. register ABI  - before each op, t0 holds the tensor element count and
-                     t1/t2/t3 hold addresses derived from the right operands
-  5. matmul shape  - t4/t5/t6 carry M/K/N matching the declared tensor shapes
+  1. op sequence   - the descriptor .word directives, in order, match the .aiir
+  2. encoding      - every word equals llvm-mc's ai.<op> x0, t4, x0 encoding
+  3. bit fields    - opcode 0x0B, funct7 0x0A, funct3 per op, rd=0, rs1=t4, rs2=0
+  4. descriptor    - t4 points at sp-4096 and the six words are
+                     [A, B, OUT, N or M, K, N2] for the declared tensor shapes
+  5. operands      - A/B/OUT pointers match the .aiir operands and stack slots
   6. .data table   - the weak demo_operands table matches the `; @operands:` line
   7. -O0 purity    - the software file contains no custom AI word at all
 
@@ -24,14 +24,15 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MC = os.path.join(ROOT, 'llvm-build', 'bin', 'llvm-mc')
+DESC_SLOT = 4096
 
 FUNCT3 = {'add': 0, 'relu': 1, 'mul': 2, 'matmul': 3}
 OP_BY_F3 = {v: k for k, v in FUNCT3.items()}
-MNEMONIC = {  # canonical fixed-register form used by the XAi backend
-    'add': 'ai.add t3, t1, t2',
-    'relu': 'ai.relu t3, t1, zero',      # relu ignores rs2, so the field is 0
-    'mul': 'ai.mul t3, t1, t2',
-    'matmul': 'ai.matmul t3, t1, t2',
+MNEMONIC = {  # descriptor form: ai.<op> rd, desc, rs2
+    'add': 'ai.add x0, t4, x0',
+    'relu': 'ai.relu x0, t4, x0',
+    'mul': 'ai.mul x0, t4, x0',
+    'matmul': 'ai.matmul x0, t4, x0',
 }
 
 
@@ -39,8 +40,20 @@ def f32(x):
     return struct.unpack('<f', struct.pack('<f', float(x)))[0]
 
 
+def tensor_slot(t):
+    return 16 + 64 * (t - 2)
+
+
+def arg_ref(t):
+    if t == 0:
+        return ('addr', 'a0', 0)
+    if t == 1:
+        return ('addr', 'a1', 0)
+    return ('addr', 'sp', -tensor_slot(t))
+
+
 def llvm_encodings():
-    """Ask the patched LLVM for the byte encoding of each AI op."""
+    """Ask the patched LLVM for the byte encoding of each descriptor AI op."""
     enc = {}
     for op, txt in MNEMONIC.items():
         r = subprocess.run([MC, '-triple', 'riscv64', '-mattr=+xai', '-show-encoding'],
@@ -89,65 +102,50 @@ def numel(dims):
     return n
 
 
-def track_state(lines):
-    """Very small abstract interpreter over li/mv/addi for the t-registers.
+def track_calls(lines):
+    """Abstract-interpret the six-slot descriptor setup before each .word.
 
-    Returns a list of (line_number, op, snapshot) snapshots taken at each .word.
-    A snapshot maps register -> ('imm', value) | ('addr', base, offset).
+    Returns [(line_number, comment, word, regs, desc)] snapshots at each custom
+    AI word.  Register values are ('imm', value) or ('addr', base, offset);
+    descriptor values are the same, keyed by byte offset from t4.
     """
-    state, snaps = {}, []
+    regs, desc, calls = {}, {}, []
     for no, ln in enumerate(lines, 1):
         code = ln.split('#')[0].rstrip()
         m = re.match(r'\s*li\s+(t\d),\s*(-?\d+)', code)
         if m:
-            state[m.group(1)] = ('imm', int(m.group(2)))
+            regs[m.group(1)] = ('imm', int(m.group(2)))
             continue
         m = re.match(r'\s*mv\s+(t\d),\s*(a\d|t\d|sp)', code)
         if m:
             src = m.group(2)
-            if src.startswith('a'):
-                state[m.group(1)] = ('addr', src, 0)     # a kernel argument pointer
+            if src.startswith('a') or src == 'sp':
+                regs[m.group(1)] = ('addr', src, 0)
             else:
-                state[m.group(1)] = dict(state).get(src, ('unknown', src))
+                regs[m.group(1)] = regs.get(src, ('unknown', src))
             continue
         m = re.match(r'\s*addi\s+(t\d),\s*(sp|a\d|t\d),\s*(-?\d+)', code)
         if m:
-            state[m.group(1)] = ('addr', m.group(2), int(m.group(3)))
+            regs[m.group(1)] = ('addr', m.group(2), int(m.group(3)))
+            continue
+        m = re.match(r'\s*add\s+(t\d),\s*(sp|a\d|t\d),\s*(t\d)', code)
+        if m:
+            src = regs.get(m.group(3))
+            if src and src[0] == 'imm':
+                regs[m.group(1)] = ('addr', m.group(2), src[1])
+            else:
+                regs[m.group(1)] = ('unknown', m.group(3))
+            continue
+        m = re.match(r'\s*sd\s+(t\d),\s*(-?\d+)\(t4\)', code)
+        if m:
+            desc[int(m.group(2))] = regs.get(m.group(1), ('unknown', m.group(1)))
             continue
         m = re.match(r'\s*\.word\s+(0x[0-9a-f]+)\s*#\s*(.*)', ln)
         if m and int(m.group(1), 16) & 0x7f == 0x0B:      # a custom-0 AI word only
-            snaps.append((no, m.group(2).strip(), int(m.group(1), 16), dict(state)))
-    return snaps
-
-
-def comment_issues(snaps):
-    """The trailing comment on each .word is the human-facing claim about it.
-
-    If the comment and the bits ever disagree, the assembly is misleading even
-    though it may still run.  Check the mnemonic, the named registers and the
-    stated length against the decoded word and the tracked t0.
-    """
-    out = []
-    for line_no, cmt, word, state in snaps:
-        op = OP_BY_F3.get((word >> 12) & 7, '?')
-        rd, rs1, rs2 = (word >> 7) & 31, (word >> 15) & 31, (word >> 20) & 31
-        names = {6: 't1', 7: 't2', 28: 't3', 0: 'zero'}
-        listed = [names.get(rd, '?'), names.get(rs1, '?')] \
-            + ([names.get(rs2, '?')] if op != 'relu' else [])
-        head = re.match(r'(?:ai\.)?([a-z]+)\s*(.*)', cmt)
-        if not head or head.group(1) != op:
-            out.append('line %d: comment %r does not name the op the bits encode (%r)'
-                       % (line_no, cmt, op))
-            continue
-        regs = re.findall(r'\bt\d\b|\bzero\b', head.group(2))
-        if regs != listed:
-            out.append('line %d: comment names %s but the bits encode %s'
-                       % (line_no, regs, listed))
-        m = re.search(r'(?:len|n)=(\d+)', cmt)
-        if m and 't0' in state and state['t0'] != ('imm', int(m.group(1))):
-            out.append('line %d: comment says len=%s but t0 holds %r'
-                       % (line_no, m.group(1), state['t0'][1]))
-    return out
+            calls.append((no, m.group(2).strip(), int(m.group(1), 16),
+                          dict(regs), dict(desc)))
+            desc = {}
+    return calls
 
 
 def check_demo(name, enc):
@@ -157,17 +155,15 @@ def check_demo(name, enc):
     hw = open(hw_path).read()
     problems = []
 
-    # --- 1. operation sequence -------------------------------------------
-    snaps = track_state(hw.splitlines())
-    problems += comment_issues(snaps)
-    got_ops = [OP_BY_F3.get(int(w) >> 12 & 7, '?') for _, _, w, _ in snaps]
+    calls = track_calls(hw.splitlines())
+    got_ops = [OP_BY_F3.get(word >> 12 & 7, '?') for _, _, word, _, _ in calls]
     if got_ops != [op for _, op, _, _ in ops]:
         problems.append('op sequence %s != .aiir %s'
                         % (got_ops, [o[1] for o in ops]))
-        return problems, len(snaps)
+        return problems, len(calls)
 
-    for idx, ((line_no, cmt, word, state), (_, ai_op, args, out_dims)) in \
-            enumerate(zip(snaps, ops), 1):
+    for idx, ((line_no, cmt, word, regs, desc), (dst, ai_op, args, out_dims)) in \
+            enumerate(zip(calls, ops), 1):
         op = ai_op
         # --- 2. encoding cross-checked against llvm-mc ---------------------
         if word != enc[op]:
@@ -176,55 +172,40 @@ def check_demo(name, enc):
         # --- 3. individual bit fields --------------------------------------
         fields = dict(opcode=word & 0x7f, rd=(word >> 7) & 31, rs1=(word >> 15) & 31,
                       rs2=(word >> 20) & 31, funct3=(word >> 12) & 7, funct7=(word >> 25) & 0x7f)
-        want = dict(opcode=0x0B, funct7=0x0A, funct3=FUNCT3[op], rd=28, rs1=6,
-                    rs2=0 if op == 'relu' else 7)
+        want = dict(opcode=0x0B, funct7=0x0A, funct3=FUNCT3[op], rd=0, rs1=29, rs2=0)
         for k, v in want.items():
             if fields[k] != v:
                 problems.append('%s (line %d): %s=%d expected %d'
                                 % (op, line_no, k, fields[k], v))
-        # --- 4/5. register ABI ---------------------------------------------
-        if op == 'matmul':
-            m_dim, n_dim = out_dims
-            k_dim = numel(shapes.get(args[0], [1])) // (m_dim or 1)
-            for reg, want_v, lbl in (('t4', m_dim, 'M'), ('t5', k_dim, 'K'),
-                                     ('t6', n_dim, 'N')):
-                got = state.get(reg)
-                if got != ('imm', want_v):
-                    problems.append('matmul (line %d): %s in %s is %r, shape says %d'
-                                    % (line_no, lbl, reg, got, want_v))
+        # --- 4. trailing comment -------------------------------------------
+        cm = re.match(r'(?:ai\.)?([a-z]+)\s+desc=t4$', cmt)
+        if not cm or cm.group(1) != op:
+            problems.append('%s (line %d): misleading comment %r' % (op, line_no, cmt))
+
+        # --- 5. descriptor pointer and six words ---------------------------
+        if regs.get('t4') != ('addr', 'sp', -DESC_SLOT):
+            problems.append('%s (line %d): t4 is %r, expected sp-%d'
+                            % (op, line_no, regs.get('t4'), DESC_SLOT))
+        want_desc = {0: arg_ref(args[0]), 16: ('addr', 'sp', -tensor_slot(dst))}
+        if op == 'relu':
+            want_desc[8] = ('imm', 0)
         else:
-            want_n = numel(out_dims)
-            got = state.get('t0')
-            if got != ('imm', want_n):
-                problems.append('%s (line %d): element count t0 is %r, tensor<%s> says %d'
-                                % (op, line_no, got, 'x'.join(map(str, out_dims)), want_n))
-        # operand pointers must be distinct slots unless both really are an input
-        ptrs = {r: state.get(r) for r in ('t1', 't2', 't3')}
-        for r, v in ptrs.items():
-            if r == 't2' and op == 'relu':      # relu is unary: rs2 encodes 0, t2 unused
-                continue
-            if v is None:
-                problems.append('%s (line %d): %s never set' % (op, line_no, r))
-            elif v[0] == 'imm':
-                problems.append('%s (line %d): %s holds an immediate %r, not an address'
-                                % (op, line_no, r, v))
-        if ptrs['t3'] and ptrs['t3'][0] == 'addr' and ptrs['t3'][1] != 'sp':
-            problems.append('%s (line %d): destination t3 should be a stack slot, got %r'
-                            % (op, line_no, ptrs['t3']))
-        for r, arg in zip(('t1', 't2'), args):
-            got = ptrs[r]
-            if not got:
-                continue
-            base = got[1] if got[0] == 'addr' else None
-            if arg in (0, 1) and base != 'a%d' % arg:
-                problems.append('%s (line %d): %s should point at input a%d, got %r'
-                                % (op, line_no, r, arg, got))
-            elif arg >= 2 and base != 'sp':
-                problems.append('%s (line %d): %s should point at temp %%d\'s stack slot,'
-                                ' got %r' % (op, line_no, r, arg, got))
-        # a temp must never be its own destination
-        if ptrs['t1'] and ptrs['t1'] == ptrs['t3']:
-            problems.append('%s (line %d): srcA and dst are the same slot' % (op, line_no))
+            want_desc[8] = arg_ref(args[1])
+        if op == 'matmul':
+            M, N = out_dims
+            K = numel(shapes.get(args[0], [1])) // (M or 1)
+            want_desc.update({24: ('imm', M), 32: ('imm', K), 40: ('imm', N)})
+        else:
+            n = numel(out_dims)
+            want_desc.update({24: ('imm', n), 32: ('imm', 0), 40: ('imm', 0)})
+        for off in sorted(want_desc):
+            got = desc.get(off)
+            if got != want_desc[off]:
+                problems.append('%s (line %d): desc+%d is %r, expected %r'
+                                % (op, line_no, off, got, want_desc[off]))
+        if desc.get(0) == desc.get(16):
+            problems.append('%s (line %d): srcA and dst are the same slot'
+                            % (op, line_no))
 
     # --- 6. operand override table -----------------------------------------
     table = re.search(r'demo_operands:\s*\n\s*\.word\s+(0x[0-9a-f]+)\s*\n'
@@ -262,7 +243,7 @@ def check_demo(name, enc):
                 problems.append('-O0 file contains mnemonic %s' % op)
     else:
         problems.append('no -O0 build present (%s)' % os.path.basename(sw_path))
-    return problems, len(snaps)
+    return problems, len(calls)
 
 
 def main():
@@ -283,7 +264,7 @@ def main():
             for p in problems:
                 print('      ', p)
         else:
-            print('PASS: %s  %d AI words: encodings, bit fields, register ABI, '
+            print('PASS: %s  %d AI words: encodings, descriptor, operand slots, '
                   'operand table and -O0 purity all check out' % (name, nwords))
     return 1 if bad else 0
 

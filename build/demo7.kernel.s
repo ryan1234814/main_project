@@ -45,13 +45,24 @@ demo_operands:
         .text
         .align  2
 ai_kernel:
-        li      t4, 2                      # M
-        li      t5, 4                      # K
-        li      t6, 2                      # N
         mv      t1, a0
         mv      t2, a1
-        addi    t3, sp, -16                 # C %d
-        .word   0x14733e0b                # ai.matmul t3, t1, t2, 2x4x2
+        addi    t3, sp, -16
+                                # dst %2
+        li      t4, -4096
+        add     t4, sp, t4                   # AISS descriptor
+        sd      t1, 0(t4)
+        sd      t2, 8(t4)
+        sd      t3, 16(t4)
+        li      t5, 2
+        sd      t5, 24(t4)
+        li      t5, 4
+        sd      t5, 32(t4)
+        li      t5, 2
+        sd      t5, 40(t4)
+        fence                               # flush descriptor/data
+        .word   0x140eb00b                # ai.matmul desc=t4
+        fence                               # invalidate stale dst
         addi    t1, sp, -16
         mv      t2, a2                      # OUT
         li      t0, 16

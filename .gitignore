@@ -12,7 +12,8 @@ build/*_pipeline.png
 # Generated measured pipeline logs + unit-test scratch (regenerable via make)
 build/*.pipeline.csv
 build/unit/
+build/shakti/
 
-# Chipyard / firtool proof-of-concept scratch (real-Rocket eval, not part of the project)
-chipyard/
-toolbench/
+# Full Shakti-C upstream clone; only the AISS overlay is tracked in
+# hardware/aiss/shakti-c/ (see its README for the apply/build steps).
+/shakti-c/

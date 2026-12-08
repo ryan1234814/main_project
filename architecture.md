@@ -1,6 +1,10 @@
 # System & Hardware Architecture: AISS (AI-Instruction Set Sub-extension)
 
-This document specifies the architectural block diagrams, microarchitectural dataflow, compilation pipeline, and memory subsystem for the **AISS** RISC-V AI acceleration platform. The base machine is the open-source **Rocket Chip** core's **RV64IMAFD** unprivileged ISA; the four AI instructions are bolted on in the RISC-V `custom-0` opcode space so they run on that same core without colliding with standard instructions.
+This document specifies the architectural block diagrams, microarchitectural dataflow, compilation pipeline, and memory subsystem for the **AISS** RISC-V AI acceleration platform.
+
+> **Current implementation (2026-12-09):** the active hardware target is **Shakti-C 6.2.0** in Bluespec/BSC (`shakti-c/src/aiss.bsv`, `shakti-c/test_soc/c64_c32/Soc.bsv`). The compiler writes a six-word descriptor `[A, B, OUT, N or M, K, N2]` at `sp-4096`, points `x29/t4` at it, and executes a descriptor-pointer `custom-0` word (`funct3=op`, `rs1=t4`, `rd=0`, `rs2=0`); the core decodes that as an AISS MMIO store at `0x30000 + op*8`. Current words are `ai.add=0x140e800b`, `ai.relu=0x140e900b`, `ai.mul=0x140ea00b`, `ai.matmul=0x140eb00b`.
+>
+> The root `rvss` test path models the same descriptor MMIO (and keeps the legacy custom-0 fixed-register decode for historical `.word` tests). **Sections 2–5 below describe the original rvss/Rocket-era microarchitecture and are retained as historical context**; the authoritative current hardware spec is `docs/riscv-aiss-spec.md`, and §6 has been updated to the descriptor ABI.
 
 ---
 
@@ -18,7 +22,9 @@ This document specifies the architectural block diagrams, microarchitectural dat
 
 ## 1. High-Level System Architecture
 
-The system consists of an end-to-end flow spanning high-level machine learning intermediate representation (MLIR-style `.aiir` **or** LLVM IR with `llvm.riscv.ai.*` intrinsics), dual-mode assembly code generation (**standalone `ai-compiler` + real LLVM `XAi` backend** at `llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td` / `llvm/IR/IntrinsicsRISCV.td`), bare-metal runtime integration, and an execution simulator implementing a standard RISC-V RV64IMAFD core coupled with an on-chip custom AI coprocessor. Both compilers emit byte-identical `custom-0 0x0B f7 0x0A` encodings (`0x14730e0b` etc.), verified via `llvm-mc --show-encoding` and `rvss` (see `TEST_RESULTS.md` §4).
+The system consists of an end-to-end flow spanning a high-level MLIR-style `.aiir` representation, dual-mode lowering in `ai-compiler` (`-O1` AISS descriptor hardware, `-O0` scalar RV64IMAFD software), bare-metal runtime integration, the **Shakti-C** hardware implementation, and the `rvss` ISS used by the root test suite. The current `-O1` path emits a six-word descriptor plus a descriptor-pointer `custom-0` word (`0x140e800b` etc.); the LLVM `XAi` intrinsic path now uses the same descriptor ABI. The earlier Rocket/Chipyard fixed-register path (`0x14730e0b`) is retained only as historical context in §§2–5 and `TEST_RESULTS.md`.
+>
+> **Verification status (2026-12-09):** `make test` passes 99 demo checks plus 35/35 unit cases on `rvss`; `make test-shakti` passes 35/35 on the Shakti-C Verilator RTL (8 demo oracle checks + 8 `-O1==-O0` checks + 19 unit `-O1==-O0` checks). The RTL runner is `tests/shakti/run-shakti-tests.sh`; the shared drivers are linked against `runtime/runtime_shakti.c` + `shakti-c/benchmarks/common/{crt.S,syscalls.c,link.ld}`.
 
 ```
        +-------------------------------------------------------------+
@@ -73,11 +79,10 @@ The system consists of an end-to-end flow spanning high-level machine learning i
 flowchart TD
     subgraph Frontend["Frontend / Compiler Layer"]
         A[".aiir Source (MLIR Dialect)"] --> B["ai-compiler"]
-        A2["LLVM IR (.ll) llvm.riscv.ai.*"] --> B2["LLVM llc -march=riscv64 -mattr=+xai<br/>RISCVInstrInfoAI.td XAi"]
+        A2["LLVM IR (.ll) llvm.riscv.ai.*"] --> B2["LLVM llc -march=riscv64 -mattr=+xai<br/>RISCVInstrInfoAI.td XAi (descriptor)"]
         B -->|"-O1 Flag"| C["Custom-0 .word Instructions (AISS)"]
         B -->|"-O0 Flag"| D["Scalar RV64IMAFD Assembly (Fallback)"]
-        B2 -->|"ai.add/relu/mul/matmul<br/>fixed regs x5/x6/x7/x28"| C
-        B2 -->|"generic ai.add t3,t1,t2"| C
+        B2 -.->|"historical fixed-register XAi<br/>x5/x6/x7/x28 (not current)"| C
     end
 
     subgraph BuildLayer["Toolchain & Packaging Layer"]
@@ -360,9 +365,11 @@ The machine defines an 8 MB contiguous RAM boundary starting at address `0x80000
 
 ## 6. Instruction Encoding & Register ABI Interface
 
-### Custom-0 Instruction Encoding (R-Type)
+### Current descriptor form (`custom-0`, opcode `0x0B`)
 
-The AISS instruction set adheres to the RISC-V 32-bit R-type instruction format reserved for implementation-specific coprocessors (`custom-0` = `0x0B`).
+The AISS operation is a 32-bit R-type instruction in the RISC-V `custom-0`
+opcode space. `funct3` selects the operation; `rs1` is the descriptor pointer;
+`rd` and `rs2` are zero:
 
 ```
  31             25 24         20 19         15 14   12 11          7 6            0
@@ -370,36 +377,50 @@ The AISS instruction set adheres to the RISC-V 32-bit R-type instruction format 
 |     funct7      |     rs2     |     rs1     |funct3 |     rd      |    opcode    |
 |     7 bits      |    5 bits   |    5 bits   |3 bits |    5 bits   |    7 bits    |
 +-----------------+-------------+-------------+-------+-------------+--------------+
-|     0001010     |   (srcB)    |   (srcA)    |  op   |    (dst)    |   0001011    |
-|      0x0A       |   opt/reg   |   opt/reg   | 0..3  |   opt/reg   | 0x0B (cust0) |
+|     0001010     |      0      |   t4 = 29   |  op   |      0      |   0001011    |
+|      0x0A       |             |  descriptor | 0..3  |             | 0x0B (cust0) |
 +-----------------+-------------+-------------+-------+-------------+--------------+
 ```
 
-### Dedicated Register ABI Mapping (standalone + LLVM XAi)
+| Instruction | funct3 | Descriptor fields used | Operation |
+|---|---|---|---|
+| `ai.add` | `0` | `[A, B, OUT, N, 0, 0]` | `OUT[i] = A[i] + B[i]` for `i < N` |
+| `ai.relu` | `1` | `[A, 0, OUT, N, 0, 0]` | `OUT[i] = max(0, A[i])` for `i < N` |
+| `ai.mul` | `2` | `[A, B, OUT, N, 0, 0]` | `OUT[i] = A[i] * B[i]` for `i < N` |
+| `ai.matmul` | `3` | `[A, B, OUT, M, K, N2]` | `OUT[i,j] = sum_k A[i,k] * B[k,j]` |
 
-Both `ai-compiler.c:16` and the LLVM `XAi` backend (`RISCVInstrInfoAI.td: AI_*_IMPLICIT Defs=[X28] Uses=[X5,X6,X7,X29-31]`, `IntrinsicsRISCV.td: int_riscv_ai_*`, `llc -mattr=+xai`) implement the identical fixed convention. LLVM generic forms (`AI_ADD GPR:$rd`) exist only for `llvm-mc`/`inline-asm` `ai.add t3,t1,t2`; the intrinsic path is fixed-register and byte-identical (`0x14730e0b` etc.). To enable whole-tensor operations (including multidimensional matrix dimensions) without register spill overhead, the architecture utilizes a dedicated calling convention:
+The descriptor is six little-endian 64-bit words at `sp-4096`:
 
 ```
-+---------------+---------------+------------------------------------------------------+
-| Register Name | ABI Mnemonic  | Functional Role in AISS Coprocessor                  |
-+---------------+---------------+------------------------------------------------------+
-| x5            | t0            | Element Count (Vector length n for add, relu, mul)   |
-| x6            | t1            | Base Address Pointer: Source Tensor A                |
-| x7            | t2            | Base Address Pointer: Source Tensor B                |
-| x28           | t3            | Base Address Pointer: Destination Tensor (Result)    |
-| x29           | t4            | Matrix Dimension M (Rows of Matrix A)                |
-| x30           | t5            | Matrix Dimension K (Columns of A / Rows of B)        |
-| x31           | t6            | Matrix Dimension N (Columns of Matrix B)             |
-+---------------+---------------+------------------------------------------------------+
+sp-4096 + 0   : A pointer
+sp-4096 + 8   : B pointer (0 for relu)
+sp-4096 + 16  : OUT pointer
+sp-4096 + 24  : N (elementwise) or M (matmul)
+sp-4096 + 32  : 0 (elementwise) or K (matmul)
+sp-4096 + 40  : 0 (elementwise) or N2 (matmul)
 ```
 
-*Note*: Because `t0`–`t6` are defined as caller-saved temporary registers in the standard RISC-V ABI, the hardware AI coprocessor requires no operating system context-switching or register saving support.
+`ai-compiler` emits `li t4,-4096; add t4,sp,t4`, six `sd`, a `fence`, the
+descriptor custom-0 word, and a second `fence`. The hardware maps the word to
+`AISSBase + op*8` (`AISSBase = 0x0003_0000`), reads the descriptor over its AXI
+master, and drives the AISS datapath. The MMIO slave holds the AXI `B` response
+until DMA completes, so the scalar store retiring means the operation is done.
 
----
+### Historical fixed-register ABI
+
+Earlier Rocket/Chipyard work and the first LLVM `XAi` revision used `x5=t0=n`,
+`x6=t1=A`, `x7=t2=B`, `x28=t3=OUT`, `x29/x30/x31=M/K/N` and the old words
+`0x14730e0b`/`0x14031e0b`/`0x14732e0b`/`0x14733e0b`. That ABI is retained only
+for historical tests and is not used by the current compiler, LLVM intrinsic
+path, or Shakti-C hardware.
 
 ## 7. Semihosting & Verification Architecture
 
-The simulator and runtime interface via an asynchronous bidirectional mailbox structure (`tohost` / `fromhost`) mapped in the `.data` segment.
+The `rvss` simulator and root runtime interface via an asynchronous bidirectional
+mailbox structure (`tohost` / `fromhost`) mapped in the `.data` segment. The
+Shakti-C RTL instead uses the UART-backed `putchar`/`printf` in
+`shakti-c/benchmarks/common/syscalls.c`, with `runtime/runtime_shakti.c` providing
+the same `print_*`/`exit_sim` API to the shared drivers.
 
 ```
        SIMULATED RISC-V BARE-METAL PROGRAM                 HOST SIMULATOR (rvss)

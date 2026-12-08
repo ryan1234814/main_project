@@ -1,8 +1,5 @@
 #include <stdint.h>
-#include "rocc.h"
-
-extern volatile uint64_t tohost[2];
-extern volatile uint64_t fromhost[2];
+#include <stdio.h>
 
 static volatile float A[16] __attribute__((aligned(16))) = {
   1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f, 7.0f, -8.0f,
@@ -27,11 +24,15 @@ static volatile desc_t D;
 
 static void aiss_op(uint64_t op)
 {
-  uint64_t rd;
+  uint64_t desc = (uint64_t)(uintptr_t)&D;
   asm volatile("fence" ::: "memory");
-  ROCC_INSTRUCTION_DSS(0, rd, (uint64_t)(uintptr_t)&D, op, 0);
+  switch (op) {
+    case 0: asm volatile(".insn r 0x0b, 0, 0x0a, x0, %0, x0" :: "r"(desc) : "memory"); break;
+    case 1: asm volatile(".insn r 0x0b, 1, 0x0a, x0, %0, x0" :: "r"(desc) : "memory"); break;
+    case 2: asm volatile(".insn r 0x0b, 2, 0x0a, x0, %0, x0" :: "r"(desc) : "memory"); break;
+    case 3: asm volatile(".insn r 0x0b, 3, 0x0a, x0, %0, x0" :: "r"(desc) : "memory"); break;
+  }
   asm volatile("fence" ::: "memory");
-  (void)rd;
 }
 
 static int bit_eq(float got, int want)
@@ -72,8 +73,11 @@ static void set_desc(uint64_t n, uint64_t k, uint64_t n2)
     int j;                                      \
     aiss_op(op);                                \
     for (j = 0; j < (n); j++)                   \
-      if (!bit_eq(OUT[j], (exp)[j]))            \
+      if (!bit_eq(OUT[j], (exp)[j])) {          \
+        printf("AISS FAIL op=%d lane=%d got=%x\n", (int)(op), j, \
+               ((union { float f; uint32_t u; }){ .f = OUT[j] }).u); \
         return (code);                          \
+      }                                         \
   } while (0)
 
 int main(void)
@@ -100,16 +104,14 @@ int main(void)
   A[0] = 1.5f; B[0] = 2.25f;
   set_desc(1, 0, 0);
   aiss_op(0);
-  if (!bit_eqf(OUT[0], 3.75f))
-    return 5;
+  if (!bit_eqf(OUT[0], 3.75f)) return 5;
   aiss_op(2);
-  if (!bit_eqf(OUT[0], 3.375f))
-    return 6;
+  if (!bit_eqf(OUT[0], 3.375f)) return 6;
 
-  ((volatile uint32_t *)(void *)A)[0] = 0x80000000u; /* -0.0 */
-  ((volatile uint32_t *)(void *)A)[1] = 0x7fc00000u; /* NaN */
-  ((volatile uint32_t *)(void *)A)[2] = 0xbf800000u; /* -1.0 */
-  ((volatile uint32_t *)(void *)A)[3] = 0x7f800000u; /* +inf */
+  ((volatile uint32_t *)(void *)A)[0] = 0x80000000u;
+  ((volatile uint32_t *)(void *)A)[1] = 0x7fc00000u;
+  ((volatile uint32_t *)(void *)A)[2] = 0xbf800000u;
+  ((volatile uint32_t *)(void *)A)[3] = 0x7f800000u;
   set_desc(4, 0, 0);
   aiss_op(1);
   if (!bits_eq(OUT[0], 0u) || !bits_eq(OUT[1], 0u) ||
@@ -121,11 +123,12 @@ int main(void)
   set_desc(1, 2, 1);
   aiss_op(3);
   {
-    float e = 1.5f * 2.5f;
-    e = e + (-2.25f) * 0.5f;
-    if (!bit_eqf(OUT[0], e))
-      return 8;
+    volatile float p0 = 1.5f * 2.5f;
+    volatile float p1 = -2.25f * 0.5f;
+    volatile float e = p0 + p1;
+    if (!bit_eqf(OUT[0], e)) return 8;
   }
 
+  printf("AISS PASS\n");
   return 0;
 }

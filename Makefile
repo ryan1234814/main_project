@@ -22,7 +22,7 @@ MARCH    = -march=rv64imafd -mabi=lp64 -mcmodel=medany -mno-relax
 CFLAGS   = $(MARCH) -O2 -ffreestanding -nostdlib -fno-builtin -Wall
 LDFLAGS  = -T $(RUNTIME)/riscv64.ld -nostdlib -static
 
-.PHONY: all clean test $(DEMOS) run-all dump-% set-% pipeline-% pipeline-all
+.PHONY: all clean test test-shakti test-all $(DEMOS) run-all dump-% set-% pipeline-% pipeline-all
 
 all: $(ALL)
 
@@ -95,6 +95,13 @@ set-%:
 test: all
 	@bash tests/run-tests.sh
 	@bash tests/unit/run-unit.sh
+
+# Full demo/unit suite on the Shakti-C Verilator RTL. Requires shakti-c/bin/out.
+test-shakti: all
+	@test -x shakti-c/bin/out || { echo "build shakti-c/bin/out first (see setup.md)"; exit 1; }
+	@bash tests/shakti/run-shakti-tests.sh --unit
+
+test-all: test test-shakti
 
 clean:
 	rm -rf $(BUILD) ai-compiler rvss

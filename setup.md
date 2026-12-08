@@ -9,9 +9,18 @@ One-time requirements (already present on this machine):
 
 All commands below are run from the project root.
 
-> **Target ISA:** every binary is built for the open-source **Rocket Chip** core's
-> **RV64IMAFD** unprivileged ISA (`-march=rv64imafd -mabi=lp64`), with the four AISS
-> AI instructions layered on in the RISC-V `custom-0` opcode space.
+> **Current hardware target:** **Shakti-C 6.2.0** (Bluespec/BSC), built in
+> `shakti-c/`. The runtime demos and `rvss` below are still built for the
+> **RV64IMAFD** unprivileged ISA (`-march=rv64imafd -mabi=lp64`) so the same
+> bare-metal ELF can run on the simulator; the Shakti-C test image is compiled
+> separately with `-march=rv64imafdc -mabi=lp64d`.
+>
+> **Current AISS ABI:** the compiler emits a six-word descriptor and a
+> descriptor-pointer `custom-0` word (`funct3=op`, `rs1=x29/t4`, `rd=0`,
+> `rs2=0`), e.g. `0x140e800b` for `ai.add`. The hardware decodes it as an AISS
+> MMIO store at `0x30000 + op*8`. The older fixed-register ABI
+> (`x5/x6/x7/x28`, `0x14730e0b`) is historical and is retained only in the
+> historical sections of `README.md`/`TEST_RESULTS.md`.
 
 ---
 
@@ -26,8 +35,8 @@ This builds:
 
 * `ai-compiler` — the AI-dialect compiler (host binary)
 * `rvss` — the RISC-V ISA simulator (host binary)
-* `build/demo1.elf`, `build/demo2.elf`, `build/demo3.elf` — the demo kernels
-  compiled for RISC-V (`-march=rv64imafd -mabi=lp64 -mcmodel=medany`)
+* `build/demo1.elf` … `build/demo8.elf` — the demo kernels compiled for
+  RISC-V (`-march=rv64imafd -mabi=lp64 -mcmodel=medany`)
 
 The **LLVM XAi backend** is already built at `llvm-build/bin/clang|llc|llvm-mc` (Release, `RISCV` only, `XAi` at `llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td` / `llvm/IR/IntrinsicsRISCV.td`). To rebuild it from source (as in `TEST_RESULTS.md` §1):
 
@@ -66,7 +75,7 @@ PASS: demo1 relu((A+B)*A)
 ...  (operand + result checks for demo2 … demo8)
 PASS: sw demo1 matches hardware
 ...  (sw/hw parity for demo2 … demo8)
-PASS: demo1  3 AI words: encodings, bit fields, register ABI, operand table and -O0 purity all check out
+PASS: demo1  3 AI words: encodings, descriptor, operand slots, operand table and -O0 purity all check out
 ...  (asm-check for demo2 … demo8)
 PASS: generated .s files match the AISS encoding and register ABI
 PASS: demo1 oracle vs simulator
@@ -80,6 +89,26 @@ done.
 UNIT TEST SUMMARY:  35 PASS, 0 FAIL
 ============================================================
 ```
+
+### 2b. Run the same demo/unit suite on Shakti-C RTL
+
+After `shakti-c/bin/out` has been built (§3b):
+
+```bash
+make test-shakti
+```
+
+This runs all eight demos on the Shakti-C Verilator RTL, checks each against
+`tests/oracle.py`, checks `-O1` hardware against `-O0` software, then runs every
+generated `build/unit/*.aiir` case on RTL and checks `-O1 == -O0`. Expected tail:
+
+```
+SHAKTI-C TEST SUMMARY: 35 PASS, 0 FAIL
+```
+
+`tests/shakti/run-shakti-tests.sh` is the underlying runner; `runtime/runtime_shakti.c`
+is the UART-backed `print_str`/`print_int`/`print_float`/`exit_sim` shim that lets
+the shared `runtime/driver.c` and `tests/unit/unit_driver.c` link against Shakti.
 
 ---
 
@@ -156,6 +185,55 @@ Each run ends with `[rvss] retired N instructions, exit=0` — exit code 0 and
 
 ---
 
+## 3b. Build and run the current Shakti-C AISS hardware
+
+The active hardware implementation lives in `shakti-c/` (Bluespec/BSC). From the
+repo root:
+
+```bash
+cd shakti-c
+export PATH=$PWD/.tools:/opt/homebrew/Cellar/bsc/2026.07.1_1/bin:$PATH
+source .venv/bin/activate
+gmake -j8 generate_verilog
+gmake -j8 link_verilator
+```
+
+If BSC reports that the design is unchanged after you edit `src/aiss.bsv`,
+remove the stale intermediates and regenerate:
+
+```bash
+rm -f build/hw/intermediate/{aiss,Soc,DebugSoc,TbSoc}.bo \
+      build/hw/intermediate/{aiss,Soc,DebugSoc,TbSoc}.ba \
+      build/hw/verilog/{mkaiss,mkSoc,mkTbSoc,mkDebugSoc}.v
+gmake -j8 generate_verilog
+gmake -j8 link_verilator
+```
+
+Build the AISS test image and run it:
+
+```bash
+cd /Users/ryangeorge/llvm
+riscv64-unknown-elf-gcc -std=gnu11 -DCUSTOM -fno-builtin \
+    -march=rv64imafdc -mabi=lp64d -mcmodel=medany -mno-relax \
+    -ffp-contract=off -O2 -nostdlib -static \
+    -T shakti-c/benchmarks/common/link.ld \
+    shakti-c/benchmarks/common/crt.S \
+    shakti-c/benchmarks/common/syscalls.c \
+    hardware/aiss/test/aiss_shakti_test.c \
+    -o /tmp/aiss_shakti_test.elf
+elf2hex 8 4194304 /tmp/aiss_shakti_test.elf 2147483648 > shakti-c/bin/code.mem
+cd shakti-c/bin
+timeout 30 ./out
+```
+
+The UART output is written to `shakti-c/bin/app_log`; success ends with
+`AISS PASS`. The Verilator warning `code.mem:4194304: $readmem file ended
+before specified final address` is harmless.
+
+To run the **full demo/unit suite** on the RTL, use §2b (`make test-shakti`).
+
+---
+
 ## 4. Compile one demo by hand (shows every pipeline stage)
 
 ```bash
@@ -195,29 +273,37 @@ Expected: the `OUT = [...]` lines match the demo results in §3 exactly.
 
 ---
 
-## 6. Inspect the custom AI instructions in the binary (standalone vs LLVM)
+## 6. Inspect the custom AI instructions in the binary
 
 ```bash
-# raw .word custom-0 encodings in the generated assembly (standalone ai-compiler)
-grep -n "\.word" build/demo1.kernel.s build/demo2.kernel.s build/demo3.kernel.s
+# descriptor setup + custom-0 word in the generated assembly
+grep -n -A14 "\.word" build/demo1.kernel.s | head -20
 
-# and in the linked binary (objdump shows them as .word, not mnemonics)
+# the linked binary: objdump shows the custom word as .word
 riscv64-unknown-elf-objdump -d build/demo1.elf | sed -n '/<ai_kernel>:/,/ret/p'
-# LLVM XAi path — same bytes via llvm-mc / llc
-llvm-build/bin/llvm-mc -triple=riscv64 -mattr=+xai --show-encoding -assemble <<<"ai.add t3, t1, t2"
-# -> [0x0b,0x0e,0x73,0x14] = 0x14730e0b
-llvm-build/bin/llvm-mc -triple=riscv64 -mattr=+xai --show-encoding -assemble <<<"ai.matmul t3, t1, t2"
-# -> [0x0b,0x3e,0x73,0x14] = 0x14733e0b
+
+# current descriptor form: ai.<op> x0, t4, x0
+llvm-build/bin/llvm-mc -triple=riscv64 -mattr=+xai --show-encoding -assemble <<<"ai.add x0, t4, x0"
+# -> [0x0b,0x80,0x0e,0x14] = 0x140e800b
+llvm-build/bin/llvm-mc -triple=riscv64 -mattr=+xai --show-encoding -assemble <<<"ai.matmul x0, t4, x0"
+# -> [0x0b,0xb0,0x0e,0x14] = 0x140eb00b
 ```
 
-You will see `0x…0b` words — `custom-0` (`0x0B`) AISS instructions
-(`ai.add` / `ai.mul` / `ai.relu` / `ai.matmul`) executed by the simulator's
-AI unit. Cross-check an encoding against `docs/riscv-aiss-spec.md` (now with XAi LLVM mapping):
+The six `sd` instructions before each `.word` fill the descriptor
+`[A, B, OUT, N or M, K, N2]` at `sp-4096`; `t4` points at it. The word itself
+has `rd=0`, `rs1=x29/t4`, `rs2=0`, and `funct3` selects the operation. Cross-check
+an encoding against `docs/riscv-aiss-spec.md`:
 
 ```bash
-riscv64-unknown-elf-objdump -d build/demo1.elf | grep -m1 "\.word\|0x14730e0b"
-# 0x14730e0b = funct7 0x0A | funct3 0 (ai.add) | opcode 0x0B  (standalone and LLVM XAi identical)
+riscv64-unknown-elf-objdump -d build/demo1.elf | grep -m1 "\.word"
+# 0x140e800b = funct7 0x0A | funct3 0 (ai.add) | rs1=t4 | opcode 0x0B
 ```
+
+The LLVM `llc` intrinsic path now emits the same descriptor form
+(`0x140e800b`/`0x140e900b`/`0x140ea00b`/`0x140eb00b`), and
+`tests/unit/run-unit.sh` Phase 2 checks those words. The old fixed-register
+`0x14730e0b` form is historical only and is not used by the current compiler,
+LLVM intrinsic path, or hardware.
 
 ---
 

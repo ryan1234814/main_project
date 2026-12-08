@@ -11,11 +11,11 @@
  *   RV64A     : LR/SC + AMO*.{W,D} executed functionally (single hart)
  *   RV64F/D   : loads/stores, arithmetic, FMA, comparisons, conversions,
  *               sign-injection, FCLASS — with proper NaN-boxing for f32
- *   AISS      : custom-0 (opcode 0x0B, funct7 0x0A) AI instructions:
+ *   AISS      : descriptor-based AI MMIO at 0x30000 (plus the legacy
+ *               custom-0 opcode 0x0B form):
  *                 ai.add  ai.mul  ai.relu  ai.matmul
- *               Register convention (set up by the compiler before each .word):
- *                 x5=t0 count, x6=t1 srcA, x7=t2 srcB,
- *                 x28=t3 dst, x29/x30/x31 = M/K/N for matmul
+ *               The compiler stores x29/t4 to AISSBase+op*8; the six-word
+ *               descriptor is [A, B, OUT, N or M, K, N2].
  *
  * The custom-0 opcode (0x0B) is reserved by the RISC-V spec for customer
  * extensions, so the AISS ops never collide with any standard RV64IMAFD
@@ -36,6 +36,8 @@
 #define RAM_BASE  0x80000000ULL
 #define RAM_SIZE  (8u * 1024 * 1024)            /* 8 MB */
 #define STACK_TOP (RAM_BASE + RAM_SIZE - 16)
+#define AISS_BASE 0x00030000ULL
+#define AISS_END  0x00030FFFULL
 
 static uint8_t *ram;
 static uint64_t x[32];
@@ -120,7 +122,18 @@ static uint64_t load(uint64_t a, int size) {
     for (int i = size - 1; i >= 0; i--) v = (v << 8) | ram[p + i];
     return v;
 }
+static void aiss_mmio_store(uint64_t desc, int op);
+
 static void store(uint64_t a, uint64_t v, int size) {
+    if (a >= AISS_BASE && a <= AISS_END) {
+        if (size != 8) {
+            fprintf(stderr, "rvss: AISS MMIO store size %d @0x%llx (need 8)\n",
+                    size, (unsigned long long)a);
+            trace_dump(); exit(2);
+        }
+        aiss_mmio_store(v, (int)((a - AISS_BASE) >> 3));
+        return;
+    }
     if (!in_ram(a)) { fprintf(stderr, "rvss: store fault @0x%llx\n", (unsigned long long)a); trace_dump(); exit(2); }
     mem_stores++;
     uint64_t p = addr_of(a);
@@ -173,6 +186,58 @@ static void ai_matmul(uint64_t d, uint64_t a, uint64_t b, int M, int K, int N) {
             uint32_t u; memcpy(&u, &acc, 4);
             store(d + 4*(i*N + j), u, 4);
         }
+}
+
+static void ai_trace_vec(const char *lbl, uint64_t addr, int n);
+
+/* Descriptor-based AISS op: the scalar store to AISSBase+op*8 supplies the
+ * descriptor pointer; this executes the same datapath as the legacy custom-0
+ * AISS instruction and records the same trace/pipeline accounting. */
+static void aiss_mmio_store(uint64_t desc, int op) {
+    if (op < 0 || op > 3) {
+        fprintf(stderr, "rvss: AISS MMIO op %d @0x%llx out of range\n",
+                op, (unsigned long long)pc);
+        trace_dump(); exit(2);
+    }
+    uint64_t a = load(desc, 8), b = load(desc + 8, 8), d = load(desc + 16, 8);
+    int w3 = (int)load(desc + 24, 8);
+    int w4 = (int)load(desc + 32, 8);
+    int w5 = (int)load(desc + 40, 8);
+    const char *nm = (op == 0) ? "ai.add" : (op == 1) ? "ai.relu"
+                   : (op == 2) ? "ai.mul" : "ai.matmul";
+    uint32_t enc = (0x0Au << 25) | (29u << 15) | ((uint32_t)op << 12) | 0x0Bu;
+    long pl_overhead = insn_count - pl_prev_insns;
+    long pl_l0 = mem_loads, pl_s0 = mem_stores;
+    long pl_work = (op == 3) ? (long)w3 * w4 * w5 : w3;
+    switch (op) {
+    case 0: ai_vadd(d, a, b, w3); break;
+    case 1: ai_vrelu(d, a, w3); break;
+    case 2: ai_vmul(d, a, b, w3); break;
+    case 3: ai_matmul(d, a, b, w3, w4, w5); break;
+    }
+    ai_steps++;
+    log_pipeline(pc, enc, nm, pl_overhead, pl_l0, pl_s0, pl_work);
+    if (trace_ai) {
+        printf("\n[ai-trace] step %ld: %s  @0x%08llx  (.word 0x%08x, desc=0x%llx)\n",
+               ai_steps, nm, (unsigned long long)pc, enc,
+               (unsigned long long)desc);
+        if (op == 3) {
+            printf("  shape: M=%d K=%d N=%d\n", w3, w4, w5);
+            ai_trace_vec("srcA:", a, w3 * w4);
+            ai_trace_vec("srcB:", b, w4 * w5);
+            ai_trace_vec("dst:",  d, w3 * w5);
+        } else if (op == 1) {
+            printf("  length: n=%d\n", w3);
+            ai_trace_vec("srcA:", a, w3);
+            ai_trace_vec("dst:",  d, w3);
+        } else {
+            printf("  length: n=%d\n", w3);
+            ai_trace_vec("srcA:", a, w3);
+            ai_trace_vec("srcB:", b, w3);
+            ai_trace_vec("dst:",  d, w3);
+        }
+        fflush(stdout);
+    }
 }
 
 /* Print one AI operand/result vector (reads the live simulated RAM). */
@@ -369,7 +434,7 @@ static void step(void) {
 
     uint64_t npc = pc + 4;
     switch (op) {
-    case 0x37: if (rd) x[rd] = (uint64_t)(uint32_t)imm_u; break;      /* lui: RV64 zero-extends the 32-bit result */
+    case 0x37: if (rd) x[rd] = (uint64_t)imm_u; break;                /* lui: RV64 sign-extends the 32-bit result */
     case 0x17: if (rd) x[rd] = pc + imm_u; break;                     /* auipc*/
     case 0x6F: if (rd) x[rd] = pc + 4; npc = pc + imm_j; break;       /* jal  */
     case 0x67: { uint64_t t = (x[rs1] + imm_i) & ~1ULL;
@@ -630,44 +695,7 @@ fp_done:;
             fprintf(stderr, "rvss: unknown custom-0 f7=0x%02x @0x%llx\n", f7, (unsigned long long)pc);
             trace_dump(); exit(2);
         }
-        uint64_t dst = x[28], srcA = x[6];
-        const char *nm = (f3 == 0) ? "ai.add" : (f3 == 1) ? "ai.relu"
-                       : (f3 == 2) ? "ai.mul" : "ai.matmul";
-        long pl_overhead = insn_count - pl_prev_insns;  /* scalar insns retired between AI ops */
-        long pl_l0 = mem_loads, pl_s0 = mem_stores;     /* snapshot: op's own traffic = delta */
-        /* real AI-engine datapath work = the scalar-loop iteration count rvss runs */
-        long pl_work = (f3 == 3) ? x[29] * x[30] * x[31] : x[5];
-        switch (f3) {
-        case 0: ai_vadd(dst, srcA, x[7], (int)x[5]); break;   /* ai.add  */
-        case 1: ai_vrelu(dst, srcA, (int)x[5]); break;        /* ai.relu */
-        case 2: ai_vmul(dst, srcA, x[7], (int)x[5]); break;   /* ai.mul  */
-        case 3: ai_matmul(dst, srcA, x[7], (int)x[29], (int)x[30], (int)x[31]); break;
-        default: fprintf(stderr, "rvss: unknown AISS funct3=%d\n", f3); trace_dump(); exit(2); }
-        ai_steps++;                       /* count BEFORE the vectors are logged */
-        log_pipeline(pc, I, nm, pl_overhead, pl_l0, pl_s0, pl_work);
-        if (trace_ai) {
-            printf("\n[ai-trace] step %ld: %s  @0x%08llx  (.word 0x%08x)\n",
-                   ai_steps, nm, (unsigned long long)pc, I);
-            if (f3 == 3) {
-                int M = (int)x[29], K = (int)x[30], N = (int)x[31];
-                printf("  shape: M=%d K=%d N=%d\n", M, K, N);
-                ai_trace_vec("srcA:", srcA, M * K);
-                ai_trace_vec("srcB:", x[7], K * N);
-                ai_trace_vec("dst:",  dst,  M * N);
-            } else if (f3 == 1) {
-                int n = (int)x[5];
-                printf("  length: n=%d\n", n);
-                ai_trace_vec("srcA:", srcA, n);
-                ai_trace_vec("dst:",  dst,  n);
-            } else {
-                int n = (int)x[5];
-                printf("  length: n=%d\n", n);
-                ai_trace_vec("srcA:", srcA, n);
-                ai_trace_vec("srcB:", x[7], n);
-                ai_trace_vec("dst:",  dst,  n);
-            }
-            fflush(stdout);
-        }
+        aiss_mmio_store(x[rs1], f3);
         } break;
     default:
         fprintf(stderr, "rvss: illegal insn 0x%08x op=0x%02x @0x%llx\n",

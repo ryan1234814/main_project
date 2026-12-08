@@ -1,140 +1,163 @@
 # AISS — AI-instruction Set Sub-extension (custom-0 ISA spec)
 
-A minimal RISC-V **custom extension** specification, written against the
-RISC-V Unprivileged ISA (Volume 1) instruction-encoding rules. It occupies the
-**`custom-0` major opcode (`0x0B`)** — the opcode space the spec reserves for
-per-implementation custom extensions — with `funct7 = 0x0A`.
-
-This is the exact encoding emitted by `ai-compiler -O1` and decoded by `rvss`.
+A minimal RISC-V **custom extension** for f32 tensor operations. It occupies the
+**`custom-0` major opcode (`0x0B`)** with `funct7 = 0x0A`. The current reference
+implementation targets **Shakti-C** (Bluespec/BSC); the earlier Rocket/Chipyard
+implementation has been removed.
 
 ## Instructions
 
-All four operate on **f32** tensors in RAM. Operand addresses are 64-bit
-register values; the element count / matrix dims come from integer registers.
-No memory faults are signalled (the hardware would use PMP-like checks; the
-simulator traps on out-of-RAM accesses).
+All four operate on **f32** tensors in memory. A single 64-bit descriptor pointer
+selects all addresses and dimensions. No memory faults are signalled by the
+instruction itself; the accelerator may return an AXI error response.
 
-| funct3 | Mnemonic   | Operation (elementwise over `n` or matmul M×K @ K×N) |
-|-------:|------------|-------------------------------------------------------|
-| 0      | `ai.add`   | `dst[i] = A[i] + B[i]`                                |
-| 1      | `ai.relu`  | `dst[i] = max(0, A[i])`                               |
-| 2      | `ai.mul`   | `dst[i] = A[i] × B[i]`                                |
-| 3      | `ai.matmul`| `dst[m,n] = Σ_k A[m,k] × B[k,n]`                      |
+| funct3 | Mnemonic   | Operation |
+|-------:|------------|-----------|
+| 0      | `ai.add`   | `dst[i] = A[i] + B[i]` |
+| 1      | `ai.relu`  | `dst[i] = max(0, A[i])` |
+| 2      | `ai.mul`   | `dst[i] = A[i] * B[i]` |
+| 3      | `ai.matmul`| `dst[m,n] = sum_k A[m,k] * B[k,n]` |
 
 ## Encoding (R-type)
 
 ```
  31       25  24    20  19    15  14  12  11     7  6      0
-┌───────────┬─────────┬─────────┬───────┬─────────┬─────────┐
-│ funct7    │  rs2    │  rs1    │funct3 │   rd    │ opcode  │
-│ 0x0A      │ (unused)│ (unused)│  op   │(unused) │ 0x0B    │
-└───────────┴─────────┴─────────┴───────┴─────────┴─────────┘
++-----------+---------+---------+-------+---------+---------+
+| funct7    |  rs2    |  rs1    |funct3 |   rd    | opcode  |
+| 0x0A      |    0    | desc reg|  op   |    0    |  0x0B   |
++-----------+---------+---------+-------+---------+---------+
 ```
 
-* `funct7 = 0x0A` distinguishes AISS from other users of `custom-0`.
-* `rd/rs1/rs2` fields are **not** used for register operands — the ABI below
-  uses fixed registers so one `.word` can encode a whole tensor operation
-  with arbitrarily many elements. (A future revision may multiplex operand
-  banks through these fields.)
-* Assembly syntax used by the standalone compiler is a raw `.word`; the canonical
-  assembler mnemonic would be e.g. `ai.add x28, x6, x7` (informational only).
-  **With the LLVM `XAi` extension** (`-march=rv64gc_xai` / `-mattr=+xai` at `llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td`), both `ai.add t3,t1,t2` (generic `GPR` form) and the fixed-register `ai.add` (via `call void @llvm.riscv.ai.add()`, `Defs=[X28] Uses=[X5,X6,X7]`) are recognized by `llvm-mc`/`llc`/`clang` and encode byte-identically to the standalone `.word` (`0x14730e0b` etc., verified `llvm-mc --show-encoding` / `riscv64-unknown-elf-objdump -d`).
+* `funct7 = 0x0A`, `opcode = 0x0B`, `funct3 = op`.
+* `rs1` (bits 19:15) is the integer register containing the 64-bit descriptor
+  pointer. The compiler uses `x29`/`t4`, but the hardware reads the encoded
+  register number from `inst[19:15]`; any integer register may be used.
+* `rd` and `rs2` are zero.
+* Encodings emitted by `ai-compiler -O1`:
+  * `ai.add`    `0x140e800b`
+  * `ai.relu`   `0x140e900b`
+  * `ai.mul`    `0x140ea00b`
+  * `ai.matmul` `0x140eb00b`
 
-## Register ABI (fixed by the compiler, honoured by the hardware/AI unit)
+## Descriptor layout
 
-| Register | ABI name | Role |
-|----------|----------|------|
-| `x5`  | `t0` | element count `n` (add/relu/mul) |
-| `x6`  | `t1` | address of source A |
-| `x7`  | `t2` | address of source B (unused by relu) |
-| `x28` | `t3` | address of destination |
-| `x29` | `t4` | matmul M (rows of A) |
-| `x30` | `t5` | matmul K (cols of A / rows of B) |
-| `x31` | `t6` | matmul N (cols of B) |
+The descriptor is six little-endian 64-bit words:
 
-`t0`–`t6` are caller-saved temporaries in the standard ABI, so the AI unit
-needs no additional architectural state and requires no context-switch
-support.
+| Word | Field | Meaning |
+|-----:|-------|---------|
+| 0 | `A`   | address of source A |
+| 1 | `B`   | address of source B (ignored by `ai.relu`) |
+| 2 | `OUT` | address of destination |
+| 3 | `N` / `M` | element count for elementwise ops; matmul rows M |
+| 4 | `K`   | matmul inner dimension K (ignored by elementwise ops) |
+| 5 | `N2`  | matmul columns N (ignored by elementwise ops) |
 
-The count in `t0` (and the `M/K/N` in `t4`–`t6`) is **the number of elements of
-the operation's declared result tensor**, not a fixed tile width: an elementwise
-op producing `tensor<4x4xf32>` must set `t0=16`. A count narrower than the
-result leaves the remaining lanes holding stale stack contents, which is easy
-to miss because a driver may only print the first few lanes.
+The descriptor must be 8-byte aligned. The compiler places it at `sp - 4096`
+and writes it with six `sd` instructions.
 
-## Memory layout rules
+## Launch mechanism
 
-* Tensors are tightly packed f32 (4-byte) arrays, row-major for matmul.
-* In-place operation is allowed only when `dst == A` (not `dst == B`).
-* Address alignment: 4-byte for elementwise ops; 16-byte recommended for
-  matmul rows (not enforced by the simulator).
+The instruction is lowered as an **8-byte store** to an AISS MMIO slave:
 
-## Semantic notes
+```
+address = AISSBase + funct3 * 8
+AISSBase = 0x0003_0000
+AISSEnd  = 0x0003_0FFF
+```
 
-* Arithmetic is IEEE-754 binary32, round-to-nearest-even (simulated exactly
-  by host `float` ops in `rvss.c`).
-* ReLU treats `-0.0` as `0.0`; NaN inputs propagate as NaN.
-* No flags, no FP exceptions, no CSRs — AISS is side-effect-free apart from
-  the destination memory writes.
+The stored value is the descriptor pointer. The AISS slave holds the AXI `B`
+response until the accelerator has finished all reads and writes, so the
+instruction cannot retire before the operation completes.
 
-## Example
+### Cache coherence
 
-`OUT = relu((A + B) * A)` on 8 elements (demo1's own operands: `A=[2 -3 4 -5 6 -7 8 -9]`,
-`B=[10 20 30 40 50 60 70 80]`):
+AISS uses its own AXI master and does not snoop the RISC-V D-cache. The compiler
+therefore emits:
+
+1. `fence` before the AISS store, to flush tensor inputs and the descriptor;
+2. the AISS store;
+3. `fence` after the store, to invalidate stale destination cache lines.
+
+## Semantics
+
+* Arithmetic is IEEE-754 binary32, round-to-nearest-even.
+* `ai.matmul` multiplies and accumulates as separate `fmul` and `fadd`
+  operations (two roundings), matching the AISS hardware. The compiler's `-O0`
+  software fallback may use fused `fmadd.s`; use separate operations or
+  `-ffp-contract=off` when bit-exact comparison matters.
+* `ai.relu` maps negatives, `-0.0`, and all NaNs to `+0.0`; positive finite
+  values and `+inf` are preserved.
+* Elementwise operations process `N` elements. Matmul processes `M x K @ K x N`
+  with row-major tensors.
+* In-place operation is allowed only when `OUT == A` for elementwise ops.
+* AXI reads are 8-byte aligned; a 4-byte f32 is selected from the appropriate
+  half of the 64-bit beat. AXI writes use `wstrb=0x0F` or `0xF0` accordingly.
+
+## Compiler lowering example
+
+`OUT = relu((A + B) * A)` on 8 elements:
 
 ```asm
-li   t0, 8          # n
-mv   t1, a0         # A
-mv   t2, a1         # B
-addi t3, sp, -16    # tmp
-.word 0x14730e0b    # ai.add   dst=t3, A=t1, B=t2
-li   t0, 8
-addi t1, sp, -16    # A = tmp
-mv   t2, a0
-addi t3, sp, -80    # dst
-.word 0x14732e0b    # ai.mul   dst=t3, A=t1, B=t2
-li   t0, 8
-addi t1, sp, -80
-addi t3, sp, -144
-.word 0x14031e0b    # ai.relu  dst=t3, A=t1
+li      t4, -4096
+add     t4, sp, t4        # descriptor at sp-4096
+sd      t1, 0(t4)         # A
+sd      t2, 8(t4)         # B
+sd      t3, 16(t4)        # OUT
+li      t5, 8
+sd      t5, 24(t4)        # N
+sd      x0, 32(t4)        # K
+sd      x0, 40(t4)        # N2
+fence
+.word   0x140e800b        # ai.add, descriptor in t4
+fence
+
+li      t4, -4096
+add     t4, sp, t4
+sd      t1, 0(t4)         # A = previous OUT
+sd      t2, 8(t4)         # B = original A
+sd      t3, 16(t4)        # next OUT
+li      t5, 8
+sd      t5, 24(t4)
+sd      x0, 32(t4)
+sd      x0, 40(t4)
+fence
+.word   0x140ea00b        # ai.mul, descriptor in t4
+fence
+
+li      t4, -4096
+add     t4, sp, t4
+sd      t1, 0(t4)         # A = previous OUT
+sd      x0, 8(t4)         # B unused
+sd      t3, 16(t4)        # final OUT
+li      t5, 8
+sd      t5, 24(t4)
+sd      x0, 32(t4)
+sd      x0, 40(t4)
+fence
+.word   0x140e900b        # ai.relu, descriptor in t4
+fence
 ```
 
-(the exact demo1 sequence — see `build/demo1.kernel.s`)
+The full compiler output is produced by `./ai-compiler -O1 -o out.s demos/demo1.aiir`.
 
-### Traced execution (what `RVSS_AI_TRACE=1` prints for the sequence above)
+## Shakti-C implementation
 
-Running the demo1 ELF with `RVSS_AI_TRACE=1` decodes each custom word and dumps its
-operands and destination, showing the intermediate vectors between the chained ops:
+* `shakti-c/src/aiss.bsv` — AXI4 slave/master, descriptor fetch, vector add/mul/relu,
+  matmul loop, `mkfpu_fm_add_sub#(32,23,8)` datapath, completion/error handling.
+* `shakti-c/src/aiss.defines` — AISS MMIO and opcode constants.
+* `shakti-c/src/decoder.bsv` — decodes `custom-0`/`funct7=0x0A` as an AISS MMIO store.
+* `shakti-c/test_soc/c64_c32/Soc.bsv` — AISS slave at number 6 and AXI master wiring.
+* `shakti-c/test_soc/c64_c32/Soc.defines` — AISS/Debug/Trace/Memtrace slave numbering.
 
-```text
-step 1 ai.add   srcA=[2 -3 4 -5 6 -7 8 -9] srcB=[10 20 30 40 50 60 70 80] dst=[12 17 34 35 56 53 78 71]
-step 2 ai.mul   srcA=[12 17 34 35 56 53 78 71] srcB=[2 -3 4 -5 6 -7 8 -9] dst=[24 -51 136 -175 336 -371 624 -639]
-step 3 ai.relu  srcA=[24 -51 136 -175 336 -371 624 -639] dst=[24 0 136 0 336 0 624 0]
-```
-
-(The trace decodes the custom AI words, so it is a hardware-path `-O1` diagnostic; the
-`-O0` software lowering emits no custom words and therefore produces no AI trace.)
-
-## Provenance / compatibility & LLVM XAi mapping
-
-* `custom-0` (`0x0B`) is reserved by the RISC-V spec for exactly this purpose;
-  Berkeley **Rocket**, **BOOM**, and the reference simulator **Spike** all
-  route it to a per-core custom decoder, so this extension style is portable
-  to real open-source cores.
-* The rest of the machine is a strict **RV64IMAFD** subset — see README §2.
-* **LLVM integration:** The `XAi` extension (`-march=rv64gc_xai`, `RISCVExtension<1,0>` at `RISCVInstrInfoAI.td: FeatureVendorXAi`, `HasVendorXAi`) is the upstream-realizable name for this spec. Encoding tables are `RVInstR<0x0A,funct3,OPC_CUSTOM_0>` (`RISCVInstrFormats.td:347`) with hard-wired `rd=28 rs1=6 rs2=7` for the fixed-register form. Intrinsics `llvm.riscv.ai.add/relu/mul/matmul` at `llvm/IR/IntrinsicsRISCV.td` select `AI_*_IMPLICIT` via `Pat` (`RISCVInstrInfoAI.td:66`). TableGen emits `RISCVGen*` inc files; `llvm-build/bin/clang|llc|llvm-mc --mattr=+xai` emit the same `0x14730e0b`/`0x14031e0b`/… bytes as the standalone compiler.
+The current verification test is `hardware/aiss/test/aiss_shakti_test.c`. It exercises
+all four ops plus elementwise and matmul edge cases and ends with `AISS PASS`.
 
 ## Verification status
 
-* Supported lengths: elementwise `ai.add/mul/relu` handle any `n` up to the
-  simulator's VLEN limit (32); `ai.matmul` handles `MxK * KxN` with `M*N<=16`
-  and `K<=16` (the demo limit). The tensor element count comes from the
-  `tensor<...>` type in the `.aiir` source.
-* Verified by `tests/unit/run-unit.sh` (`make test`): each op tested alone
-  (`ai.add/mul/relu` at N=4,8,16; `ai.matmul` at 1x1x1, 2x2x2, 3x3x3, 4x4x4 and
-  the non-square 2x4x2) and in chains, with hardware `-O1` == software `-O0` ==
-  an independent host reference. ReLU of `[-2, 3, -0.0]` yields `[0, 3, 0]`.
-  Recorded in `TEST_RESULTS.md` §9.
-* `RVSS_AI_TRACE=1` (and `tests/unit/show.sh <case> hw trace`) prints every
-  intermediate vector of a chained kernel, giving a step-by-step view of the data
-  flowing between operations. Recorded in `TEST_RESULTS.md` §11.
+* `gmake generate_verilog`, `gmake link_verilator`, and
+  `gmake generate_boot_files` complete successfully for the Shakti-C test SoC.
+* `hardware/aiss/test/aiss_shakti_test.c` prints `AISS PASS` under the Verilator
+  simulation.
+* A compiler-generated `demos/demo1.aiir` kernel was linked against Shakti-C's
+  bare-metal startup and produced the expected `OUT` words
+  `41c00000 428a0000 43080000 0 43a80000 0 441c0000 0`.

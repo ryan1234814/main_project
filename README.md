@@ -11,7 +11,16 @@ Everything is intentionally **minimal**: two small C programs, a bare-metal runt
 eight demo kernels, and a Makefile. No LLVM/MLIR install is required to run the demo
 (the input language is an MLIR-*flavoured* text IR, parsed by a ~600-line compiler).
 
-> **New (2026-09-17):** The same AISS custom-0 extension (`XAi`, `custom-0 0x0B f7 0x0A`) is now also implemented as a **real LLVM RISC-V backend extension** (`llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td`, `IntrinsicsRISCV.td: int_riscv_ai_*`, `llvm-build/bin/clang|llc|llvm-mc --mattr=+xai / -march=rv64gc_xai`). Both the standalone `ai-compiler` and the LLVM `llc` emit byte-identical `0x14730e0b` encodings, verified via `llvm-mc --show-encoding` and `rvss` (see `TEST_RESULTS.md` §4).
+> **Current hardware target (2026-12): Shakti-C.** The AISS accelerator has been
+> ported from Rocket/Chipyard to **Shakti-C** in Bluespec/BSC, and the Rocket
+> implementation has been removed from `hardware/aiss`. `ai-compiler -O1` now
+> emits a **descriptor-pointer** custom-0 store (`funct3=op`, `rs1=descriptor`,
+> e.g. `0x140e800b` for `ai.add`), not the legacy fixed-register `0x14730e0b`
+> form. The authoritative ISA description is `docs/riscv-aiss-spec.md`; the
+> Rocket/Chipyard, `rvss`, and LLVM sections below are retained as historical
+> project context.
+
+> **LLVM XAi (current):** the same AISS custom-0 extension (`XAi`, `custom-0 0x0B f7 0x0A`) is implemented as a **real LLVM RISC-V backend extension** (`llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td`, `IntrinsicsRISCV.td: int_riscv_ai_*`, `llvm-build/bin/clang|llc|llvm-mc --mattr=+xai / -march=rv64gc_xai`). The LLVM intrinsic path now uses the same **descriptor form** as `ai-compiler -O1` (`rd=0`, `rs1=x29`, `rs2=0`) and emits byte-identical `0x140e800b/0x140e900b/0x140ea00b/0x140eb00b`, verified by `llc` + `llvm-mc --show-encoding` and the test suite (see `TEST_RESULTS.md`).
 
 ---
 
@@ -20,8 +29,8 @@ eight demo kernels, and a Makefile. No LLVM/MLIR install is required to run the 
 | File | What it is |
 |------|------------|
 | `ai-compiler.c` → `ai-compiler` | Compiler: MLIR-style `.aiir` → RISC-V RV64IMAFD assembly. `-O1` emits the **custom AI instructions** as raw `.word` encodings; default (`-O0`) lowers the same AI ops to plain scalar RV64IMAFD loops. |
-| `llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td` + `llvm/IR/IntrinsicsRISCV.td` → `llvm-build/bin/clang\|llc\|llvm-mc` | **Real LLVM XAi extension** (`-march=rv64gc_xai` / `-mattr=+xai`): fixed-register `AI_*_IMPLICIT` (`Defs=[X28] Uses=[X5,X6,X7]`) via `llvm.riscv.ai.*` intrinsics **and** generic `ai.add t3,t1,t2` forms. Emits byte-identical `0x14730e0b`/`0x14031e0b`/… as the standalone compiler (verified `llc` → `llvm-mc --show-encoding` → `rvss`). |
-| `rvss.c` → `rvss` | RISC-V instruction-set simulator (ISS): decodes and executes the **Rocket Chip RV64IMAFD** unprivileged ISA **plus the 4 custom AI instructions** on a simulated AI unit. |
+| `llvm-project/llvm/lib/Target/RISCV/RISCVInstrInfoAI.td` + `llvm/IR/IntrinsicsRISCV.td` → `llvm-build/bin/clang\|llc\|llvm-mc` | **Real LLVM XAi extension** (`-march=rv64gc_xai` / `-mattr=+xai`): descriptor `AI_*_IMPLICIT` (`rd=0`, `rs1=x29`, `rs2=0`, `Uses=[X29]`) via `llvm.riscv.ai.*` intrinsics **and** generic `ai.add t3,t1,t2` forms. Intrinsic path emits byte-identical `0x140e800b`/`0x140e900b`/`0x140ea00b`/`0x140eb00b` as the standalone compiler (verified `llc` → `llvm-mc --show-encoding` → `rvss`). |
+| `rvss.c` → `rvss` | RISC-V instruction-set simulator (ISS): decodes and executes the RV64IMAFD unprivileged ISA **plus the 4 custom AI instructions** on a simulated AI unit, using the descriptor MMIO protocol (`0x30000`) and the legacy `case 0x0B` decode. |
 | `runtime/crt0.s` | Bare-metal startup (`_start`: set `gp`/`sp`, call `main`). |
 | `runtime/riscv64.ld` | Linker script: everything placed in RAM at `0x80000000`, `_stack_top` on top. |
 | `runtime/runtime.c` | Semihosting via the `tohost` mailbox: `print_str`, `print_int`, `print_float`, `exit_sim`. |
@@ -30,18 +39,22 @@ eight demo kernels, and a Makefile. No LLVM/MLIR install is required to run the 
 | `demos/demo2.aiir` | 4×4×f32 matrix multiply → exercises `ai.matmul`. |
 | `demos/demo3.aiir` | Tiny MLP layer `relu((W·x) + (W·x))` → exercises `ai.matmul` + `ai.add` + `ai.relu` chained on one datapath. |
 | `demos/demo4..8.aiir` | More shapes and op orders: reversed chains, a non-square `2×4 @ 4×2` matmul, and a demo that overrides only `A` (so `B` stays the driver default). Each one names its own operands in its header. |
-| `Makefile` | Builds the tools, compiles every demo `.aiir` → `.s` → `.o` → ELF, and runs them on `rvss`. |
+| `Makefile` | Builds the tools, compiles every demo `.aiir` → `.s` → `.o` → ELF, and runs them on `rvss`; `make test-shakti` runs the same demo/unit suite on Shakti-C RTL. |
 
 ---
 
-## 2. Which RISC-V ISA is this? (Rocket Chip provenance)
+## 2. Which RISC-V ISA is this? (Shakti-C current; Rocket provenance historical)
 
-This project targets the **Rocket Chip** open-source RISC-V core, whose unprivileged
-base ISA is **RV64IMAFD** — that is RV64I (base integer) + **M** (multiply) + **A**
-(atomics) + **F** (single-precision float) + **D** (double-precision float). Every
-binary here is built for exactly that ISA (`-march=rv64imafd -mabi=lp64`), and the `rvss`
-simulator executes the same instruction set, so anything `riscv64-unknown-elf-gcc`
-or the LLVM RISC-V backend emits for Rocket runs unmodified.
+This project targets the **Shakti-C** RV64IMAFDC core and the Shakti-C Verilator RTL,
+whose unprivileged base ISA is **RV64IMAFD** plus the optional **C** compressed
+extension. The demos are built with `-march=rv64imafdc -mabi=lp64d -mcmodel=medany`
+for Shakti and with the corresponding RV64IMAFD flags for `rvss`. The `rvss`
+simulator executes the same instruction set, so the same compiled kernels run on
+both the ISS and the Shakti-C RTL.
+
+The **Rocket Chip** references later in this section and in the appendix are retained
+as historical project context; Rocket/Chipyard is no longer the target and its
+implementation has been removed from `hardware/aiss`.
 
 The simulator implements the parts of RV64IMAFD that the demos actually use:
 
@@ -54,18 +67,19 @@ The simulator implements the parts of RV64IMAFD that the demos actually use:
 * **F/D** — FP loads/stores, `fadd/fsub/fmul/fdiv/fsqrt`, FMA, `fmin/fmax`,
   sign-injection, comparisons, conversions, `fmv.x.w/fmv.w.x`, `fclass` — with the
   RV64 **NaN-boxing** rule for 32-bit floats.
-* **C (compressed)** is intentionally not used by the demo kernels (`.option norvc`),
-  matching a bare Rocket core without the C bitstream option.
+* **C (compressed)** is not used by the demo kernels (`.option norvc`), so the same
+  `.s` files run on both the ISS and the Shakti-C RTL.
 
-This is exactly the user-level ISA implemented by **UC Berkeley Rocket** and the official
-reference simulator **Spike (riscv-isa-sim)**, so ordinary `riscv64-unknown-elf-gcc`
-output (built for `-march=rv64imafd -mabi=lp64 -mcmodel=medany`) runs unmodified.
+The `rvss` model matches the official Spike user-level ISA for the instructions the
+demos use. Shakti-C additionally provides the UART/syscall path in
+`shakti-c/benchmarks/common/`; `tests/shakti/run-shakti-tests.sh` links the shared
+drivers against that runtime.
 
 ### The custom AI instructions use the *custom-0* opcode space
 
 The RISC-V spec reserves the major opcodes **`custom-0` (0x0B)** and `custom-1` (0x2B)
 for per-implementation custom extensions. This is the standard mechanism open-source
-cores (Rocket, BOOM, Spike) use to attach non-standard accelerators. Our **AISS
+cores (Shakti, Rocket, BOOM, Spike) use to attach non-standard accelerators. Our **AISS
 (AI-instruction Set Sub-extension)** occupies `custom-0` with `funct7 = 0x0A`:
 
 | Instruction | funct3 | Meaning (all f32, element count / dims in integer regs) |
@@ -80,32 +94,37 @@ cores (Rocket, BOOM, Spike) use to attach non-standard accelerators. Our **AISS
 ```
 31       25 24    20 19    15 14  12 11     7 6      0
 [ funct7 ][  rs2  ][  rs1  ][funct3][  rd   ][opcode ]
-[ 0x0A   ][        operand select          ][ 0x0B  ]
+[ 0x0A   ][    0     ][  x29   ][funct3][   0   ][ 0x0B  ]
 ```
 
-**Register convention** (set up by the compiler immediately before each `.word`):
+The current ABI is **descriptor-based**: `rd=0`, `rs1=x29` (`t4`), `rs2=0`, and
+`funct3` selects the op. The descriptor is six little-endian 64-bit words at
+`sp-4096`: `[A, B, OUT, N or M, K, N2]`. The core reads the descriptor from
+`AISSBase + op*8`, with `AISSBase=0x30000`.
 
-| Register | Role |
-|----------|------|
-| `x5`  (`t0`) | element count (add / relu / mul) |
-| `x6`  (`t1`) | pointer to source A |
-| `x7`  (`t2`) | pointer to source B |
-| `x28` (`t3`) | pointer to destination |
-| `x29` (`t4`) | matmul M |
-| `x30` (`t5`) | matmul K |
-| `x31` (`t6`) | matmul N |
+**Descriptor convention** (set up by the compiler immediately before each `.word`):
 
-Example — `ai.matmul` with A=x6, B=x7, dst=x28, 4×4×4:
+| Word | Role |
+|------|------|
+| 0 | pointer to source A |
+| 1 | pointer to source B |
+| 2 | pointer to destination OUT |
+| 3 | element count N (add/relu/mul) or matrix M (matmul) |
+| 4 | K (matmul; unused otherwise) |
+| 5 | N2 (matmul output columns; unused otherwise) |
+
+Example — `ai.matmul` with the descriptor at `sp-4096`, 4×4×4:
 
 ```
-li   t0, 4          # (count unused by matmul)
-mv   t1, a0         # A
-mv   t2, a1         # B
-addi t3, sp, -144  # dst
-li   t4, 4          # M
-li   t5, 4          # K
-li   t6, 4          # N
-.word 0x1c73eb0b    # custom-0 / funct7=0x0A / funct3=3  ->  ai.matmul
+li   t4, -4096      # x29: descriptor base
+add  t4, sp, t4
+li   t0, 4          # M
+sd   t0, 24(t4)     # descriptor word 3
+li   t0, 4          # K
+sd   t0, 32(t4)     # descriptor word 4
+li   t0, 4          # N2
+sd   t0, 40(t4)     # descriptor word 5
+.word 0x140eb00b    # custom-0 / funct7=0x0A / funct3=3  ->  ai.matmul
 ```
 
 (You can see these `.word` encodings in every compiled demo: `make dump-demo1`.)
@@ -154,8 +173,8 @@ instructions are specified in `docs/riscv-aiss-spec.md`.
 
   LLVM IR (.ll)  ──────────────────▶  build/*.s  ──▶  llvm-mc / clang  ──▶  ELF  ──▶  rvss
   llvm.riscv.ai.* intrinsics         llc -march=riscv64 -mattr=+xai               (same AI unit;
-                 or ai.add t3,t1,t2    [-march=rv64gc_xai]                         byte-identical 0x14730e0b)
-                 or raw .word 0x...    llvm-mc --show-encoding
+                 or ai.add t3,t1,t2    [-march=rv64gc_xai]                         descriptor words
+                 or raw .word 0x...    llvm-mc --show-encoding                     0x140e800b... )
 ```
 
 * **`-O1` (used by the demos)** — each AI op becomes one *custom-0* instruction, i.e. the

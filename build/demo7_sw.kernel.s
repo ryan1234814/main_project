@@ -47,7 +47,8 @@ demo_operands:
 ai_kernel:
         mv      a3, a0
         mv      a4, a1
-        addi    a5, sp, -16                 # C %d
+        addi    a5, sp, -16
+                                # C %2
         li      t0, 2                      # M
         li      t1, 2                      # N
         li      t2, 4                      # K

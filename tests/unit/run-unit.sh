@@ -104,14 +104,17 @@ one_case () {
 }
 
 # ---- encoding checks ------------------------------------------------------
-check_word () {  # <label> <hexword>
+check_word () {  # <label> <hexword> — descriptor form: rd=0, rs1=t4/29, rs2=0
     local w=$(( $2 ))
     local op=$(( w & 0x7F ))
     local f7=$(( (w >> 25) & 0x7F ))
-    if [ "$op" -eq 11 ] && [ "$f7" -eq 10 ]; then
-        ok "enc $2 opcode=0x$(printf '%x' $op) funct7=0x$(printf '%x' $f7)"
+    local rd=$(( (w >> 7) & 31 ))
+    local rs1=$(( (w >> 15) & 31 ))
+    local rs2=$(( (w >> 20) & 31 ))
+    if [ "$op" -eq 11 ] && [ "$f7" -eq 10 ] && [ "$rd" -eq 0 ]        && [ "$rs1" -eq 29 ] && [ "$rs2" -eq 0 ]; then
+        ok "enc $2 opcode=0x$(printf '%x' $op) funct7=0x$(printf '%x' $f7) rd=0 rs1=t4 rs2=0"
     else
-        no "enc $2 opcode=0x$(printf '%x' $op) funct7=0x$(printf '%x' $f7)"
+        no "enc $2 opcode=0x$(printf '%x' $op) funct7=0x$(printf '%x' $f7) rd=$rd rs1=$rs1 rs2=$rs2"
     fi
 }
 mc_enc () {  # <label> <asm-line> <expected-hexword>  -> llvm-mc --show-encoding
@@ -148,16 +151,16 @@ gen_aiir_mm mm444 4 4 4; one_case mm444 16 mm 4 4 4
 gen_aiir_mm mm242 2 4 2; one_case mm242 4 mm 2 4 2
 
 echo; echo "---- Phase 1 encoding checks ----"
-mc_enc ai.add    "ai.add t3, t1, t2"    0x14730e0b
-mc_enc ai.relu   "ai.relu t3, t1, zero" 0x14031e0b
-mc_enc ai.mul    "ai.mul t3, t1, t2"    0x14732e0b
-mc_enc ai.matmul "ai.matmul t3, t1, t2" 0x14733e0b
-check_word add-from-s    0x14730e0b
-check_word relu-from-s    0x14031e0b
-check_word mul-from-s    0x14732e0b
-check_word matmul-from-s  0x14733e0b
+mc_enc ai.add    "ai.add x0, t4, x0"    0x140e800b
+mc_enc ai.relu   "ai.relu x0, t4, x0"   0x140e900b
+mc_enc ai.mul    "ai.mul x0, t4, x0"    0x140ea00b
+mc_enc ai.matmul "ai.matmul x0, t4, x0" 0x140eb00b
+check_word add-from-s    0x140e800b
+check_word relu-from-s   0x140e900b
+check_word mul-from-s    0x140ea00b
+check_word matmul-from-s 0x140eb00b
 # objdump must actually show the word inside the compiled -O1 objects
-for pair in "mm444:14733e0b" "add8:14730e0b" "mul8:14732e0b" "relu8:14031e0b"; do
+for pair in "mm444:140eb00b" "add8:140e800b" "mul8:140ea00b" "relu8:140e900b"; do
     b=${pair%%:*}; want=${pair##*:}
     if ${CROSS}objdump -d "$U/$b.hw.o" 2>/dev/null | grep -qi "$want"; then
         ok "objdump $b.hw.o shows $want"
@@ -187,7 +190,7 @@ ai.entry @main
 EOF
 one_case c_mm_mm 4 mm_mm 2 2 2
 
-echo; echo "---- Phase 2 LLVM path (llc -mattr=+xai) byte-for-byte ----"
+echo; echo "---- Phase 2 LLVM path (llc -mattr=+xai) descriptor byte-for-byte ----"
 cat > "$U/xai.ll" <<'EOF'
 define void @ai_kernel(float* %a, float* %b, float* %out) {
   tail call void @llvm.riscv.ai.add()
@@ -203,7 +206,7 @@ declare void @llvm.riscv.ai.matmul()
 EOF
 $LLC -march=riscv64 -mattr=+xai --filetype=obj -o "$U/xai.o" "$U/xai.ll" 2>/dev/null
 lw=$(${CROSS}objdump -d "$U/xai.o" 2>/dev/null | grep -oE '1[0-9a-f]{7}' | sort -u | tr '\n' ' ')
-for w in 14730e0b 14031e0b 14732e0b 14733e0b; do
+for w in 140e800b 140e900b 140ea00b 140eb00b; do
     case "$lw" in *"$w"*) ok "llc +xai emits $w";; *) no "llc +xai missing $w";; esac
 done
 

@@ -47,7 +47,8 @@ demo_operands:
 ai_kernel:
         mv      a3, a0
         mv      a4, a1
-        addi    a5, sp, -16                 # C %d
+        addi    a5, sp, -16
+                                # C %2
         li      t0, 4                      # M
         li      t1, 4                      # N
         li      t2, 4                      # K
@@ -90,7 +91,8 @@ ai_kernel:
         li      t0, 16                      # n
         addi    t1, sp, -16
         addi    t2, sp, -16
-        addi    t3, sp, -80                 # dst %d
+        addi    t3, sp, -80
+                                # dst %3
 .Lsw2_3:
         flw     fa0, 0(t1)
         flw     fa1, 0(t2)
@@ -103,7 +105,8 @@ ai_kernel:
         bnez    t0, .Lsw2_3
         li      t0, 16                      # n
         addi    t1, sp, -80
-        addi    t3, sp, -144                 # dst %d
+        addi    t3, sp, -144
+                                # dst %4
 .Lsw3_4:
         flw     fa0, 0(t1)
         fmv.w.x ft3, x0                    # 0.0f

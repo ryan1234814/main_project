@@ -45,22 +45,60 @@ demo_operands:
         .text
         .align  2
 ai_kernel:
-        li      t4, 4                      # M
-        li      t5, 4                      # K
-        li      t6, 4                      # N
         mv      t1, a0
         mv      t2, a1
-        addi    t3, sp, -16                 # C %d
-        .word   0x14733e0b                # ai.matmul t3, t1, t2, 4x4x4
-        li      t0, 16                      # VLEN
+        addi    t3, sp, -16
+                                # dst %2
+        li      t4, -4096
+        add     t4, sp, t4                   # AISS descriptor
+        sd      t1, 0(t4)
+        sd      t2, 8(t4)
+        sd      t3, 16(t4)
+        li      t5, 4
+        sd      t5, 24(t4)
+        li      t5, 4
+        sd      t5, 32(t4)
+        li      t5, 4
+        sd      t5, 40(t4)
+        fence                               # flush descriptor/data
+        .word   0x140eb00b                # ai.matmul desc=t4
+        fence                               # invalidate stale dst
         addi    t1, sp, -16
         addi    t2, sp, -16
-        addi    t3, sp, -80                 # dst %d
-        .word   0x14730e0b                # add t3, t1, t2 len=16
-        li      t0, 16                      # VLEN
+        addi    t3, sp, -80
+                                # dst %3
+        li      t4, -4096
+        add     t4, sp, t4                   # AISS descriptor
+        sd      t1, 0(t4)
+        sd      t2, 8(t4)
+        sd      t3, 16(t4)
+        li      t5, 16
+        sd      t5, 24(t4)
+        li      t5, 0
+        sd      t5, 32(t4)
+        li      t5, 0
+        sd      t5, 40(t4)
+        fence                               # flush descriptor/data
+        .word   0x140e800b                # add desc=t4
+        fence                               # invalidate stale dst
         addi    t1, sp, -80
-        addi    t3, sp, -144                 # dst %d
-        .word   0x14031e0b                # relu t3, t1 len=16
+        li      t2, 0
+        addi    t3, sp, -144
+                                # dst %4
+        li      t4, -4096
+        add     t4, sp, t4                   # AISS descriptor
+        sd      t1, 0(t4)
+        sd      t2, 8(t4)
+        sd      t3, 16(t4)
+        li      t5, 16
+        sd      t5, 24(t4)
+        li      t5, 0
+        sd      t5, 32(t4)
+        li      t5, 0
+        sd      t5, 40(t4)
+        fence                               # flush descriptor/data
+        .word   0x140e900b                # relu desc=t4
+        fence                               # invalidate stale dst
         addi    t1, sp, -144
         mv      t2, a2                      # OUT
         li      t0, 16

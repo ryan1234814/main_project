@@ -13,8 +13,8 @@
  *
  * Kernel ABI: a0 = A, a1 = B, a2 = OUT.  Intermediate tensors live in
  * stack slots (sp - 16 - 64*(t-2)); scalar temps at sp - 1024 - 4*t.
- * AISS register convention: x5 = count/M?, x6 = srcA, x7 = srcB, x28 = dst,
- * matmul dims: x29 = M, x30 = K, x31 = N.
+ * AISS descriptor convention: x29/t4 points at six 64-bit words
+ * [A, B, OUT, N or M, K, N2]; the custom-0 store targets AISS MMIO.
  * ==========================================================================*/
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +27,7 @@
 #define MAX_LEN   512
 #define MAX_T     64            /* temps                                */
 #define SLOT_TEN  64            /* bytes per tensor slot (16 floats)    */
+#define DESC_SLOT 4096          /* six-word AISS descriptor below sp    */
 
 static char src[MAX_LINES][MAX_LEN];
 static int  nlines = 0;
@@ -66,6 +67,17 @@ static int temp_of(char **p, int line) {
 static int tensor_slot(int t)  { return 16 + SLOT_TEN * (t - 2); }  /* sp-off */
 static int scalar_slot(int t)  { return 1024 + 4 * t; }             /* sp-off */
 
+/* Load sp-off into reg.  addi's immediate is 12-bit, but tensor slots can
+ * reach 3984 (temp 63), so fall back to li/add for far slots. */
+static void emit_stack_addr(const char *reg, int off) {
+    if (off <= 2048)
+        emit("        addi    %s, sp, -%d", reg, off);
+    else {
+        emit("        li      %s, -%d", reg, off);
+        emit("        add     %s, sp, %s", reg, reg);
+    }
+}
+
 /* parse "tensor<a x b x f32>" after `from`; dims[] gets up to 2 numbers.
  * Only `x`-separated tokens that are entirely digits count as dimensions, so
  * the element-type token ("f32", "i32", ...) is never mistaken for a dim.  */
@@ -94,7 +106,7 @@ static int parse_dims(const char *from, int *dims) {
 static void emit_src(int t, const char *into, int line) {
     if (t == 0)      emit("        mv      %s, a0", into);
     else if (t == 1) emit("        mv      %s, a1", into);
-    else             emit("        addi    %s, sp, -%d", into, tensor_slot(t));
+    else             emit_stack_addr(into, tensor_slot(t));
     (void)line;
 }
 
@@ -104,7 +116,8 @@ static void sw_elementwise(const char *op, int d, int a, int b, int n, int line)
     emit("        li      t0, %d                      # n", n);
     emit_src(a, "t1", line);
     if (b >= 0) emit_src(b, "t2", line);
-    emit("        addi    t3, sp, -%d                 # dst %%d", tensor_slot(d), d);
+    emit_stack_addr("t3", tensor_slot(d));
+    emit("                                # dst %%%d", d);
     emit(".Lsw%d_%d:", line, d);
     emit("        flw     fa0, 0(t1)");
     if (strcmp(op, "relu") == 0) {
@@ -127,15 +140,34 @@ static void sw_elementwise(const char *op, int d, int a, int b, int n, int line)
     emit("        bnez    t0, .Lsw%d_%d", line, d);
 }
 
-/* hardware elementwise via AISS custom-0 */
-static void hw_elementwise(int f3, const char *name, int d, int a, int b, int n, int line) {
-    if (n > 32) die("tensor > 32 elements (AISS VLEN limit)", line);
-    emit("        li      t0, %d                      # VLEN", n);
+/* hardware elementwise via AISS descriptor + custom-0 MMIO store */
+static void emit_aiss_call(int f3, const char *name, int d, int a, int b,
+                           int w3, int w4, int w5, int line) {
     emit_src(a, "t1", line);
     if (b >= 0) emit_src(b, "t2", line);
-    emit("        addi    t3, sp, -%d                 # dst %%d", tensor_slot(d), d);
-    emit("        .word   0x%08x                # %s t3, t1%s len=%d",
-         ai_enc(f3, 28, 6, b >= 0 ? 7 : 0), name, b >= 0 ? ", t2" : "", n);
+    else emit("        li      t2, 0");
+    emit_stack_addr("t3", tensor_slot(d));
+    emit("                                # dst %%%d", d);
+    emit("        li      t4, -%d", DESC_SLOT);
+    emit("        add     t4, sp, t4                   # AISS descriptor");
+    emit("        sd      t1, 0(t4)");
+    emit("        sd      t2, 8(t4)");
+    emit("        sd      t3, 16(t4)");
+    emit("        li      t5, %d", w3);
+    emit("        sd      t5, 24(t4)");
+    emit("        li      t5, %d", w4);
+    emit("        sd      t5, 32(t4)");
+    emit("        li      t5, %d", w5);
+    emit("        sd      t5, 40(t4)");
+    emit("        fence                               # flush descriptor/data");
+    emit("        .word   0x%08x                # %s desc=t4",
+         ai_enc(f3, 0, 29, 0), name);
+    emit("        fence                               # invalidate stale dst");
+}
+
+static void hw_elementwise(int f3, const char *name, int d, int a, int b, int n, int line) {
+    if (n > 32) die("tensor > 32 elements (AISS VLEN limit)", line);
+    emit_aiss_call(f3, name, d, a, b, n, 0, 0, line);
 }
 
 /* software matmul MxK * KxN */
@@ -143,7 +175,8 @@ static void sw_matmul(int d, int a, int b, int M, int N, int K, int line) {
     if (M * N > 16 || K > 16) die("matmul > 4x4 (demo limit)", line);
     emit_src(a, "a3", line);                 /* A */
     emit_src(b, "a4", line);                 /* B */
-    emit("        addi    a5, sp, -%d                 # C %%d", tensor_slot(d), d);
+    emit_stack_addr("a5", tensor_slot(d));
+    emit("                                # C %%%d", d);
     emit("        li      t0, %d                      # M", M);
     emit("        li      t1, %d                      # N", N);
     emit("        li      t2, %d                      # K", K);
@@ -185,17 +218,10 @@ static void sw_matmul(int d, int a, int b, int M, int N, int K, int line) {
     emit(".Lmm_end%d:", line);
 }
 
-/* hardware matmul via AISS custom-0 macro-op */
+/* hardware matmul via AISS descriptor + custom-0 MMIO store */
 static void hw_matmul(int d, int a, int b, int M, int N, int K, int line) {
     if (M * N > 16 || K > 16) die("matmul > 4x4 (demo limit)", line);
-    emit("        li      t4, %d                      # M", M);
-    emit("        li      t5, %d                      # K", K);
-    emit("        li      t6, %d                      # N", N);
-    emit_src(a, "t1", line);
-    emit_src(b, "t2", line);
-    emit("        addi    t3, sp, -%d                 # C %%d", tensor_slot(d), d);
-    emit("        .word   0x%08x                # ai.matmul t3, t1, t2, %dx%dx%d",
-         ai_enc(3, 28, 6, 7), M, K, N);
+    emit_aiss_call(3, "ai.matmul", d, a, b, M, K, N, line);
 }
 
 /* copy returned tensor to OUT pointer (a2) */
@@ -203,7 +229,7 @@ static void emit_return(int t, int n, int line) {
     if (n <= 0) n = 16;
     if (t == 0)      emit("        mv      t1, a0");
     else if (t == 1) emit("        mv      t1, a1");
-    else             emit("        addi    t1, sp, -%d", tensor_slot(t));
+    else             emit_stack_addr("t1", tensor_slot(t));
     emit("        mv      t2, a2                      # OUT");
     emit("        li      t0, %d", n);
     emit(".Lret%d:", line);
