@@ -41,5 +41,12 @@ fi
   "$ROOT/hardware/aiss/test/aiss_shakti_test.c" \
   -o "$WORK/aiss_shakti_test.elf"
 
-elf2hex 8 4194304 "$WORK/aiss_shakti_test.elf" 2147483648 > "$WORK/code.mem"
+# The original riscv-tools elf2hex uses positional arguments. SiFive's current
+# standalone elf2hex instead accepts named options and bit-width (not bytes).
+if elf2hex --help 2>&1 | grep -q -- '--bit-width'; then
+  elf2hex --bit-width 64 --input "$WORK/aiss_shakti_test.elf" \
+    --output "$WORK/code.mem"
+else
+  elf2hex 8 4194304 "$WORK/aiss_shakti_test.elf" 2147483648 > "$WORK/code.mem"
+fi
 printf 'Created %s\n' "$WORK/code.mem"
