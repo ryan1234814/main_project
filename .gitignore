@@ -17,3 +17,6 @@ build/shakti/
 # Full Shakti-C upstream clone; only the AISS overlay is tracked in
 # hardware/aiss/shakti-c/ (see its README for the apply/build steps).
 /shakti-c/
+
+# Vivado/XSim compilation products and the generated AISS test image.
+/vivado/xsim-work/
