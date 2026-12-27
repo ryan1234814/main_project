@@ -6,15 +6,24 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SHAKTI_DIR=${SHAKTI_DIR:-"$ROOT/shakti-c"}
 WORK="$ROOT/vivado/xsim-work"
 CROSS=${CROSS:-riscv64-unknown-elf-}
+PICO_SPECS=${PICO_SPECS:-/usr/lib/picolibc/riscv64-unknown-elf/lib/rv64imafdc/lp64d/picolibc.specs}
 
 [[ -d "$SHAKTI_DIR" ]] || { echo "Missing $SHAKTI_DIR; run vivado/prepare-shakti.sh first." >&2; exit 1; }
 command -v "${CROSS}gcc" >/dev/null || { echo "Missing ${CROSS}gcc on PATH." >&2; exit 1; }
 command -v elf2hex >/dev/null || { echo "Missing elf2hex on PATH." >&2; exit 1; }
 
 mkdir -p "$WORK"
+LIBC_FLAGS=()
+# Ubuntu/Debian split the RISC-V bare-metal C library into Picolibc. Its
+# specs file supplies the matching headers and libraries; other toolchains
+# (for example, a SiFive/Newlib toolchain) keep their existing defaults.
+if [[ -f "$PICO_SPECS" ]]; then
+  LIBC_FLAGS=("--specs=$PICO_SPECS")
+fi
 "${CROSS}gcc" -std=gnu11 -DCUSTOM -fno-builtin \
   -march=rv64imafdc -mabi=lp64d -mcmodel=medany -mno-relax \
   -ffp-contract=off -O2 -nostdlib -static \
+  "${LIBC_FLAGS[@]}" \
   -T "$SHAKTI_DIR/benchmarks/common/link.ld" \
   "$SHAKTI_DIR/benchmarks/common/crt.S" \
   "$SHAKTI_DIR/benchmarks/common/syscalls.c" \
