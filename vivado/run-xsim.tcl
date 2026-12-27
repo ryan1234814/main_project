@@ -1,7 +1,7 @@
 # Build the XSim snapshot and run the bare-metal AISS smoke test to completion.
 set here [file dirname [file normalize [info script]]]
 source [file join $here create-xsim.tcl]
-xsim aiss_xsim -runall -testplusarg MAX_CYCLES=10000000
+exec xsim aiss_xsim -runall -testplusarg MAX_CYCLES=10000000 >@stdout 2>@stderr
 
 set app_log [file join [pwd] app_log]
 if {![file exists $app_log]} {

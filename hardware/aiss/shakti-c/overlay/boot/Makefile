@@ -40,11 +40,10 @@ append16: create_hex
 .PHONY: create_hex
 create_hex:
 	@dtc -O dtb -o c-class.dtb -b 0 c-class.dts
-ifeq ($(XXD_VERSION),2023)
-	@xxd -R never -e -c $(width) c-class.dtb config.c-class
-else
-	@xxd -e -c $(width) c-class.dtb config.c-class
-endif
+	@# Recent xxd releases add terminal colour escapes unless explicitly disabled.
+	@# Try the modern option first, while retaining compatibility with older xxd.
+	@if xxd -R never -e -c $(width) c-class.dtb config.c-class; then :; \
+	else xxd -e -c $(width) c-class.dtb config.c-class; fi
 	@sed '$d' config.c-class > 1
 	@mv 1 config.c-class
 ifeq ($(XLEN),128)

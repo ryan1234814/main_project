@@ -17,6 +17,13 @@ if {![file exists [file join $work code.mem]]} {
 }
 
 file mkdir $work
+foreach boot_file {boot.MSB boot.LSB} {
+  set boot_source [file join $shakti bin $boot_file]
+  if {![file exists $boot_source]} {
+    error "Missing generated Shakti boot ROM: $boot_source. Run gmake generate_boot_files in $shakti first."
+  }
+  file copy -force $boot_source [file join $work $boot_file]
+}
 cd $work
 set sources [glob -nocomplain [file join $vdir *.v]]
 if {[llength $sources] == 0} {
@@ -29,7 +36,8 @@ if {![file exists $bram1]} {
 
 # BRAM1Load is not copied by the upstream Shakti generate_verilog target.
 # The include paths mirror its Verilator build's library search paths.
-xvlog --sv -i $vdir -i [file join $shakti common_verilog] \
-      -i [file join $shakti src fpu hardfloat verilog_src] {*}$sources $bram1 $tb
-xelab tb_mkTbSoc -debug typical -s aiss_xsim
+exec xvlog --sv -i $vdir -i [file join $shakti common_verilog] \
+     -i [file join $shakti src fpu hardfloat verilog_src] {*}$sources $bram1 $tb \
+     >@stdout 2>@stderr
+exec xelab tb_mkTbSoc -debug typical -s aiss_xsim >@stdout 2>@stderr
 puts "Created XSim snapshot: $work/aiss_xsim"
